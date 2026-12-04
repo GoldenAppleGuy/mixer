@@ -1,0 +1,8 @@
+#!/bin/sh
+# Folders the audio parts write their app lists to, then restart the audio daemon so they load
+# (audiomxd on iOS 17 and later, mediaserverd before). Playing audio stops for a moment.
+for d in /var/mobile/Library/Caches/com.apple.audiomxd /var/mobile/Library/Caches/com.apple.mediaserverd /var/mobile/Library/Caches/com.goldenappleguy.mixer /var/mobile/Library/Caches/com.goldenappleguy.mixer/cmd; do
+    mkdir -p "$d" && chown mobile:mobile "$d"
+done
+killall audiomxd 2>/dev/null || killall mediaserverd 2>/dev/null
+exit 0

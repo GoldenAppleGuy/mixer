@@ -1,0 +1,5 @@
+#!/bin/sh
+case "$1" in
+    remove|purge) killall audiomxd 2>/dev/null || killall mediaserverd 2>/dev/null ;;
+esac
+exit 0

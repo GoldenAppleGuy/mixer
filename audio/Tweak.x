@@ -1,0 +1,720 @@
+// MixerAudio: runs in audiomxd, which decides which audio session interrupts which (iOS 17 and later).
+// Hooks CMSUtility_ShouldInterrupt(interruptor, victim, flag) in MediaExperience and answers "no"
+// when both are ordinary media sessions. Calls, Siri, alarms, ringtones, recording: untouched.
+// Native sessions become mixable only while another app is using PiP, preserving normal Now Playing behaviour otherwise.
+#import <Foundation/Foundation.h>
+#import "../MXLog.h"
+#import <substrate.h>
+#import <dlfcn.h>
+#import <ptrauth.h>
+#import <sys/stat.h>
+#import <sys/sysctl.h>
+#import <signal.h>
+#import "../MXFind.h"
+#import <unistd.h>
+
+#define DIR "/var/mobile/Library/Caches/com.apple.audiomxd/"
+#define LOG DIR "mixer-audio.log"
+#define OFF DIR "mixer-audio.off"          // exists = do nothing
+#define MIXABLES DIR "mixer-audio.mixable" // experimental bundle IDs, one per line
+#define MIXFILTER DIR "mixfilter.plist" // SpringBoard writes: { Whitelist: [ids], Blacklist: [ids] }
+#define AUTOMIXOFF DIR "mixer-audio.automix.off" // exists = automatic PiP mixing off
+#define NPOFF DIR "mixer-audio.np.off" // exists = leave the Now Playing flag alone
+
+@interface NSObject (MXCoreSession)
+- (NSString *)clientName;
+- (NSString *)displayID;
+- (NSString *)audioCategory;
+- (NSString *)audioMode;
+- (NSNumber *)clientPID;
+- (int)interruptionStyle;
+- (unsigned int)currentlyControllingFlags;
+- (BOOL)isPlaying;
+- (BOOL)isPiPPossible;
+- (BOOL)isTheAssistant;
+- (BOOL)hasPhoneCallBehavior;
+- (BOOL)isAirPlayReceiverSession;
+- (BOOL)isSharePlayCallSession;
+- (NSArray *)hostProcessAttribution;
+- (id)getCoreSession;
+@end
+
+static void blog(NSString *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    NSString *s = [[NSString alloc] initWithFormat:fmt arguments:ap];
+    va_end(ap);
+    time_t t = time(NULL);
+    struct tm tm;
+    localtime_r(&t, &tm);
+    NSString *line = [NSString stringWithFormat:@"%02d:%02d:%02d [%d] %@", tm.tm_hour, tm.tm_min, tm.tm_sec, getpid(), s];
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ q = dispatch_queue_create("mixer.audio.log", DISPATCH_QUEUE_SERIAL); });
+    dispatch_async(q, ^{ mxLogAppend(LOG, line.UTF8String, 256 * 1024); });
+}
+
+static NSString *describe(id s) {
+    return [NSString stringWithFormat:@"%@(%@ pid %@ %@~%@ style %d%@)", [s clientName], [s displayID],
+            [s clientPID], [s audioCategory], [s audioMode], [s interruptionStyle],
+            [s isPlaying] ? @" playing" : @""];
+}
+
+static BOOL isMedia(id s) {
+    static NSSet *cats;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cats = [NSSet setWithObjects:@"MediaPlayback", @"MediaPlaybackNoSpeaker", @"Audio/Video",
+                @"SoloAmbientSound", @"AmbientSound", nil];
+    });
+    NSString *c = [s audioCategory];
+    return c && [cats containsObject:c] && ![s isTheAssistant] && ![s hasPhoneCallBehavior] &&
+           ![s isAirPlayReceiverSession] && ![s isSharePlayCallSession];
+}
+
+// Home Screen web apps (hosted as com.apple.SafariViewService on 17.0; audio lives in WebKit's GPU process):
+// treat them as mixable so they can coexist with other media. Unknown host = treat as a web app.
+extern int proc_pidpath(int, void *, uint32_t);
+static NSString *hostOf(id s) {
+    NSArray *list = [s hostProcessAttribution];
+    if (![list isKindOfClass:NSArray.class] || !list.count) return nil;
+    NSMutableArray *out = [NSMutableArray array];
+    for (id x in list) {
+        if ([x isKindOfClass:NSData.class] && [x length] == 32) {
+            uint32_t v[8];
+            [x getBytes:v length:32];
+            char p[4096] = {0};
+            proc_pidpath((int)v[5], p, sizeof p);
+            [out addObject:p[0] ? @(p) : [NSString stringWithFormat:@"pid %u", v[5]]];
+        } else {
+            [out addObject:[x description] ?: @"?"];
+        }
+    }
+    return [out componentsJoinedByString:@","];
+}
+static NSString *effectiveID(id s);
+static NSString *hostBundleOf(id s);
+static BOOL mixFilterBlacklisted(NSString *bundle);
+
+static BOOL isWebApp(id s) {
+    if (![[s displayID] isEqualToString:@"com.apple.WebKit.GPU"]) return NO;
+    NSString *c = [s audioCategory];
+    if (![c isEqualToString:@"MediaPlayback"] && ![c isEqualToString:@"SoloAmbientSound"]) return NO;
+    if (access(OFF, F_OK) == 0) return NO;
+    if (mixFilterBlacklisted(effectiveID(s))) return NO;
+    NSString *h = hostOf(s);
+    return !h || [h containsString:@"com.apple.webapp"] || [h containsString:@"com.apple.SafariViewService"] || [h containsString:@"/Web.app/"] || [h hasPrefix:@"pid "];
+}
+
+
+static NSObject *mixableLock(void) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    return lock;
+}
+
+static NSArray *listedMixableIDs(void) {
+    static NSArray *ids;
+    static NSTimeInterval readAt;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    @synchronized(mixableLock()) {
+        if (ids && now - readAt < 1) return ids;
+        readAt = now;
+        NSString *text = [NSString stringWithContentsOfFile:@(MIXABLES) encoding:NSUTF8StringEncoding error:nil];
+        NSMutableArray *out = [NSMutableArray array];
+        for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+            NSString *x = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (x.length && ![x hasPrefix:@"#"]) [out addObject:x];
+        }
+        ids = [out copy];
+        return ids;
+    }
+}
+
+static NSDictionary *mixFilter(void) {
+    static NSDictionary *filter;
+    static NSTimeInterval readAt;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    @synchronized(mixableLock()) {
+        if (filter && now - readAt < 1) return filter;
+        readAt = now;
+        NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:@(MIXFILTER)];
+        id w = raw[@"Whitelist"], b = raw[@"Blacklist"], web = raw[@"WebAudio"], paths = raw[@"AppPaths"], mix = raw[@"Mixing"];
+        NSInteger webAudio = [web respondsToSelector:@selector(integerValue)] ? MAX(0, MIN(2, [web integerValue])) : 0;
+        NSDictionary *next = @{
+            @"Whitelist": [w isKindOfClass:[NSArray class]] ? w : @[],
+            @"Blacklist": [b isKindOfClass:[NSArray class]] ? b : @[],
+            @"WebAudio": @(webAudio),
+            @"AppPaths": [paths isKindOfClass:[NSDictionary class]] ? paths : @{},
+            @"Mixing": @(![mix respondsToSelector:@selector(boolValue)] || [mix boolValue]),
+        };
+        if (![next isEqualToDictionary:filter]) {
+            blog(@"FILTER loaded W=%lu B=%lu", (unsigned long)[next[@"Whitelist"] count], (unsigned long)[next[@"Blacklist"] count]);
+        }
+        filter = next;
+        return filter;
+    }
+}
+
+static int sessionRealPID(id s) {
+    int pid = [[s clientPID] intValue];
+    if (!pid) {
+        NSString *cn = [s clientName];
+        NSRange r = [cn rangeOfString:@"\\((\\d+)\\)" options:NSRegularExpressionSearch];
+        if (r.location != NSNotFound) {
+            NSString *inner = [cn substringWithRange:r];
+            pid = [[inner stringByTrimmingCharactersInSet:[NSCharacterSet characterSetWithCharactersInString:@"()"]] intValue];
+        }
+    }
+    return pid;
+}
+
+static NSString *hostBundleFromToken(NSData *token) {
+    if (![token isKindOfClass:NSData.class] || token.length != 32) return nil;
+    uint32_t v[8];
+    [token getBytes:v length:32];
+    char p[4096] = {0};
+    proc_pidpath((int)v[5], p, sizeof p);
+    if (!p[0]) return nil;
+    NSString *path = [@(p) hasPrefix:@"/private"] ? [@(p) substringFromIndex:8] : @(p);
+    NSDictionary *paths = mixFilter()[@"AppPaths"];
+    for (NSString *bundle in paths) {
+        NSString *appPath = paths[bundle];
+        if (![appPath isKindOfClass:[NSString class]] || !appPath.length) continue;
+        NSString *normalized = [appPath hasPrefix:@"/private"] ? [appPath substringFromIndex:8] : appPath;
+        if ([path hasPrefix:[normalized stringByAppendingString:@"/"]]) return bundle;
+    }
+    return nil;
+}
+
+static NSString *hostBundleOf(id s) {
+    int pid = sessionRealPID(s);
+    static NSMutableDictionary *gpuHosts;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ gpuHosts = [NSMutableDictionary dictionary]; });
+    NSString *resolved = nil;
+    @try {
+        NSArray *list = [s hostProcessAttribution];
+        if ([list isKindOfClass:NSArray.class]) {
+            for (id x in list) {
+                if ([x isKindOfClass:NSDictionary.class]) {
+                    id bundle = x[@"BundleID"];
+                    if ([bundle isKindOfClass:[NSString class]] && [bundle length]) { resolved = bundle; break; }
+                    NSString *fromToken = hostBundleFromToken(x[@"AuditToken"]);
+                    if (fromToken) { resolved = fromToken; break; }
+                } else if ([x isKindOfClass:NSData.class]) {
+                    NSString *fromToken = hostBundleFromToken(x);
+                    if (fromToken) { resolved = fromToken; break; }
+                }
+            }
+        }
+    } @catch (...) {
+    }
+    @synchronized(mixableLock()) {
+        for (NSNumber *key in [gpuHosts.allKeys copy]) {
+            if (kill(key.intValue, 0) != 0) [gpuHosts removeObjectForKey:key];
+        }
+        if (resolved.length && pid > 0) gpuHosts[@(pid)] = resolved;
+        if (!resolved.length && pid > 0) resolved = gpuHosts[@(pid)];
+    }
+    return resolved;
+}
+
+static NSString *effectiveID(id s) {
+    NSString *display = [s displayID];
+    @try {
+        if (![display isEqualToString:@"com.apple.WebKit.GPU"]) return display;
+        NSString *host = hostBundleOf(s);
+        if (!host.length || [host isEqualToString:@"com.apple.SafariViewService"]) return @"com.goldenappleguy.mixer.webaudio";
+        return host;
+    } @catch (...) {
+        return display;
+    }
+}
+
+static BOOL mixFilterWhitelisted(NSString *bundle) {
+    if (!bundle) return NO;
+    NSDictionary *filter = mixFilter();
+    if ([bundle isEqualToString:@"com.goldenappleguy.mixer.webaudio"]) return [filter[@"WebAudio"] integerValue] == 1;
+    return [filter[@"Whitelist"] containsObject:bundle];
+}
+
+static BOOL mixFilterBlacklisted(NSString *bundle) {
+    if (!bundle) return NO;
+    NSDictionary *filter = mixFilter();
+    if ([bundle isEqualToString:@"com.goldenappleguy.mixer.webaudio"]) return [filter[@"WebAudio"] integerValue] == 2;
+    return [filter[@"Blacklist"] containsObject:bundle];
+}
+
+static BOOL mixFilterAllows(NSString *a, NSString *b) {
+    NSDictionary *filter = mixFilter();
+    NSArray *white = filter[@"Whitelist"];
+    if (![filter[@"Mixing"] boolValue]) return NO; // Settings > Enable Audio Mixing off
+    if (mixFilterBlacklisted(a) || mixFilterBlacklisted(b)) return NO;
+    if (white.count && !(mixFilterWhitelisted(a) || mixFilterWhitelisted(b))) return NO;
+    return YES;
+}
+
+static BOOL isListedMixable(id s) {
+    if (access(OFF, F_OK) == 0) return NO;
+    NSString *c = [s audioCategory];
+    if (![c isEqualToString:@"MediaPlayback"] && ![c isEqualToString:@"SoloAmbientSound"]) return NO;
+    NSString *identifier = effectiveID(s);
+    return !mixFilterBlacklisted(identifier) && [listedMixableIDs() containsObject:identifier];
+}
+
+static NSHashTable *autoSessions(void) {
+    static NSHashTable *sessions;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ sessions = [NSHashTable weakObjectsHashTable]; });
+    return sessions;
+}
+
+static NSMapTable *autoLatches(void) {
+    static NSMapTable *latches;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ latches = [NSMapTable weakToWeakObjectsMapTable]; });
+    return latches;
+}
+
+static volatile int mixGen;
+static void mixDecisionsChanged(void) { __sync_fetch_and_add(&mixGen, 1); }
+
+static void trackSession(id s) {
+    @try {
+        mixDecisionsChanged();
+        if (isMedia(s)) {
+            if ([[s displayID] isEqualToString:@"com.apple.WebKit.GPU"]) hostBundleOf(s);
+            @synchronized(mixableLock()) {
+                [autoSessions() addObject:s];
+            }
+        }
+    } @catch (...) {
+    }
+}
+
+static void untrackSession(id s) {
+    @try {
+        mixDecisionsChanged();
+        @synchronized(mixableLock()) {
+            [autoSessions() removeObject:s];
+            [autoLatches() removeObjectForKey:s];
+        }
+    } @catch (...) {
+    }
+}
+
+static BOOL isAutoMixable(id s) {
+    @try {
+        if (access(OFF, F_OK) == 0 || access(AUTOMIXOFF, F_OK) == 0 || !isMedia(s) || ![[s clientPID] intValue] || ![s displayID]) return NO;
+        if ([[s clientName] containsString:@"\"type\":\"Auxiliary\""]) return NO;
+        if ([[s audioCategory] isEqualToString:@"PlayAndRecord"]) return NO;
+        NSString *selfID = effectiveID(s);
+        if (mixFilterBlacklisted(selfID)) return NO;
+        NSDictionary *filter = mixFilter();
+        NSArray *whitelist = filter[@"Whitelist"];
+        BOOL selfWhitelisted = mixFilterWhitelisted(selfID);
+        if (![s respondsToSelector:@selector(isPiPPossible)]) {
+            static BOOL logged;
+            @synchronized(mixableLock()) {
+                if (!logged) {
+                    logged = YES;
+                    blog(@"AUTOMIX unavailable: isPiPPossible missing");
+                }
+            }
+            return NO;
+        }
+        @synchronized(mixableLock()) {
+            id latched = [autoLatches() objectForKey:s];
+            if (latched && [autoSessions() containsObject:latched] && kill([[latched clientPID] intValue], 0) == 0) {
+                if (!whitelist.count || selfWhitelisted || mixFilterWhitelisted(effectiveID(latched))) return YES;
+                [autoLatches() removeObjectForKey:s];
+                return NO;
+            }
+            if (latched) [autoLatches() removeObjectForKey:s];
+            id holder = nil;
+            int pid = [[s clientPID] intValue];
+            for (id h in autoSessions()) {
+                if (h == s || [[h clientPID] intValue] == pid || !isMedia(h)) continue;
+                if ([h isPlaying] && [h isPiPPossible] && [h currentlyControllingFlags] && [[h audioMode] isEqualToString:@"MoviePlayback"]) {
+                    holder = h;
+                    break;
+                }
+            }
+            if (!holder) return NO;
+            if (whitelist.count && !selfWhitelisted && !mixFilterWhitelisted(effectiveID(holder))) return NO;
+            // Latch the decision for this session: audiomxd can cache or otherwise depend on the
+            // style, and flipping mixability off merely because the PiP holder paused is riskier
+            // than keeping it until this session itself goes inactive.
+            [autoLatches() setObject:holder forKey:s];
+            static NSMutableSet *pairs;
+            static dispatch_once_t once;
+            dispatch_once(&once, ^{ pairs = [NSMutableSet new]; });
+            NSString *key = [NSString stringWithFormat:@"%p:%p", s, holder];
+            if (![pairs containsObject:key]) {
+                [pairs addObject:key];
+                blog(@"AUTOMIX %@ while %@ plays", describe(s), describe(holder));
+            }
+            return YES;
+        }
+    } @catch (...) {
+        return NO;
+    }
+}
+
+static BOOL isMixableSessionUncached(id s) {
+    return isWebApp(s) || isListedMixable(s) || isAutoMixable(s);
+}
+
+// audiomxd reads interruptionStyle constantly; the decision (file checks, filter, holder scan)
+// is cached per session until a session changes state (mixGen bumps) or for one second at most, which
+// also covers filter/off-file changes (mixFilter itself re-reads once a second).
+
+static BOOL isMixableSession(id s) {
+    static NSMapTable *cache;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ cache = [NSMapTable weakToStrongObjectsMapTable]; });
+    if (!s) return NO;
+    int gen = mixGen;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    @synchronized(cache) {
+        NSArray *c = [cache objectForKey:s];
+        if (c && [c[0] intValue] == gen && now - [c[1] doubleValue] < 1.0) return [c[2] boolValue];
+    }
+    BOOL m = isMixableSessionUncached(s);
+    @synchronized(cache) { [cache setObject:@[@(gen), @(now), @(m)] forKey:s]; }
+    return m;
+}
+
+static void noteMixable(id s) {
+    static NSMutableSet *seen;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ seen = [NSMutableSet new]; });
+    NSString *key = [NSString stringWithFormat:@"%p", s];
+    @synchronized(mixableLock()) {
+        if ([seen containsObject:key]) return;
+        [seen addObject:key];
+    }
+    blog(@"MIXABLE %@", describe(s));
+}
+
+// allowedToBeNowPlayingApp is stored only when a style is assigned (8/1/4 = YES). A session that merely
+// looks mixable because of automix/the manual list keeps YES, judged on its real style. 0.4.2 test.
+static __thread BOOL rawStyle;
+
+%group Web
+static void mixCycle(void);
+static dispatch_queue_t mixq;
+static BOOL mixerAPI;
+
+// Session lifecycle hooks call this instead of a fast scan timer: events are coalesced into one
+// cycle per burst, so the enumeration cost is paid when something actually changed.
+static void mixKick(void) {
+    if (!mixq || !mixerAPI) return;
+    dispatch_async(mixq, ^{
+        static BOOL pending;
+        if (pending) return;
+        pending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 80 * NSEC_PER_MSEC), mixq, ^{
+            pending = NO;
+            mixCycle();
+        });
+    });
+}
+
+%hook MXCoreSession
+- (BOOL)mixesWithEveryone {
+    BOOL r = %orig;
+    if (r) return r;
+    @autoreleasepool {
+        BOOL m = isMixableSession(self);
+        if (m) noteMixable(self);
+        return m;
+    }
+}
+- (int)interruptionStyle {
+    int r = %orig;
+    if (rawStyle || r != 8) return r; // only the plain non-mixable style
+    @autoreleasepool {
+        BOOL m = isMixableSession(self);
+        if (m) noteMixable(self);
+        return m ? 0x10 : r;
+    }
+}
+- (void)setCurrentlyControllingFlags:(unsigned int)f {
+    @try {
+        @autoreleasepool {
+            if (isMedia(self))
+                blog(@"control %x %@ host %@", f, describe(self), hostOf(self));
+        }
+        %orig;
+        trackSession(self);
+    } @catch (...) {
+    }
+}
+- (void)setAllowedToBeNowPlayingApp:(BOOL)allowed {
+    BOOL use = allowed;
+    @try {
+        @autoreleasepool {
+            int real = -1;
+            if (!allowed && access(NPOFF, F_OK) != 0) {
+                rawStyle = YES;
+                real = [self interruptionStyle];
+                rawStyle = NO;
+                // the same predicate that restyled the session: whatever we make mixable keeps its
+                // Now Playing eligibility, or mixed web/native media can never become Now Playing
+                if (real == 8 && isMixableSession(self)) use = YES;
+            }
+            if (isMedia(self)) blog(@"NPALLOW %d -> %d style %d %@", allowed, use, real, describe(self));
+        }
+    } @catch (...) {
+        rawStyle = NO;
+        use = allowed;
+    }
+    %orig(use);
+}
+- (void)setIsPlaying:(BOOL)p {
+    @try {
+        %orig;
+        trackSession(self);
+        mixKick();
+    } @catch (...) {
+    }
+}
+- (void)setIsActive:(BOOL)active {
+    @try {
+        %orig;
+        if (active) trackSession(self);
+        else untrackSession(self);
+        mixKick();
+    } @catch (...) {
+    }
+}
+%end
+%end
+
+static int (*orig_should)(void *, void *, uint64_t);
+static int my_should(void *in, void *victim, uint64_t flag) {
+    int r = orig_should(in, victim, flag);
+    if (!r || !in || !victim) return r;
+    @autoreleasepool {
+        id a = (__bridge id)in, b = (__bridge id)victim;
+        BOOL same = [[a clientPID] intValue] == [[b clientPID] intValue];
+        BOOL mediaPair = !(flag & 0xffffffff) && !same && isMedia(a) && isMedia(b) && access(OFF, F_OK) != 0;
+        NSString *aID = effectiveID(a), *bID = effectiveID(b);
+        BOOL block = mediaPair && mixFilterAllows(aID, bID);
+        NSString *aDesc = describe(a), *bDesc = describe(b);
+        if ([[a displayID] isEqualToString:@"com.apple.WebKit.GPU"]) aDesc = [aDesc stringByAppendingFormat:@" as %@", aID];
+        if ([[b displayID] isEqualToString:@"com.apple.WebKit.GPU"]) bDesc = [bDesc stringByAppendingFormat:@" as %@", bID];
+        blog(@"%@ %@ -> %@ flag %d", block ? @"MIX" : mediaPair ? @"interrupt (filter)" : @"interrupt", aDesc, bDesc, (int)flag);
+        return block ? 0 : r;
+    }
+}
+
+// ---- Per-app volume mixer ----
+// Timer-based: no new hooks. Every 2 s (and on the volumes Darwin note) enumerate sessions via
+// MXSessionManager, duck each media session to volumes.plist[displayID] (scalar 0-1, missing = 1),
+// unduck sessions we ducked that no longer need it, and republish sessions.plist for SpringBoard.
+#import <notify.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+
+#define MIXDIR "/var/mobile/Library/Caches/com.apple.audiomxd/"
+#define MIXOFF MIXDIR "mixer.off"        // exists = mixer off (ducks released)
+#define VOLFILE MIXDIR "volumes.plist"   // SpringBoard writes: { displayID: float 0..1 }
+#define SESFILE MIXDIR "sessions.plist"  // audiomxd writes: array of session dicts
+#define VOLNOTE "com.goldenappleguy.mixer.audio.volumes"
+#define SESNOTE "com.goldenappleguy.mixer.audio.sessions"
+
+static dispatch_source_t mixTimer; // static: releasing a resumed source cancels it
+static NSMapTable *duckSources; // weak session key -> strong MXDuckingSource
+static BOOL mixerWasOff = YES;
+static NSDictionary *lastVolumes;
+static NSData *lastSessionsData;
+
+static id mixMgr(void) {
+    Class c = objc_getClass("MXSessionManager");
+    return c ? ((id (*)(id, SEL))objc_msgSend)(c, @selector(sharedInstance)) : nil;
+}
+
+static id mixMakeSource(float volume) {
+    Class c = objc_getClass("MXDuckingSource");
+    id obj = ((id (*)(id, SEL))objc_msgSend)(c, @selector(alloc));
+    typedef id (*InitFn)(id, SEL, unsigned int, unsigned long long, float, float);
+    return ((InitFn)objc_msgSend)(obj, @selector(initWithType:ID:duckVolume:duckFadeDuration:),
+                                  4, 0x617564696f6d6978ULL, volume, 0.15f);
+}
+
+static void mixApplySession(id s, float target) {
+    @try {
+        id src;
+        @synchronized(mixableLock()) { src = [duckSources objectForKey:s]; }
+        if (target < 0.999f) {
+            if (src) {
+                typedef void (*SetFloatFn)(id, SEL, float);
+                ((SetFloatFn)objc_msgSend)(src, @selector(setDuckVolume:), target);
+                typedef void (*UpdateFn)(id, SEL, id, id, float, float);
+                ((UpdateFn)objc_msgSend)(mixMgr(), @selector(updateDuckVolume:duckerSession:duckVolume:duckFadeDuration:),
+                                         s, nil, target, 0.15f);
+            } else {
+                src = mixMakeSource(target);
+                if (!src) return;
+                typedef void (*DuckFn)(id, SEL, id, id, id);
+                ((DuckFn)objc_msgSend)(mixMgr(), @selector(duckVolume:duckerSession:duckingSource:), s, nil, src);
+                @synchronized(mixableLock()) { [duckSources setObject:src forKey:s]; }
+                blog(@"VOL duck %@ -> %.2f", describe(s), target);
+            }
+        } else if (src) {
+            typedef void (*UnduckFn)(id, SEL, id, id, id);
+            ((UnduckFn)objc_msgSend)(mixMgr(), @selector(unduckVolume:sessionCausingUnduck:duckingSource:), s, nil, src);
+            @synchronized(mixableLock()) { [duckSources removeObjectForKey:s]; }
+            blog(@"VOL unduck %@", describe(s));
+        }
+    } @catch (NSException *e) { blog(@"VOL exception %@ %@", e.name, e.reason); }
+}
+
+static void mixCycle(void) {
+    @autoreleasepool {
+        if (!mixerAPI) return;
+        BOOL off = access(MIXOFF, F_OK) == 0 || access(OFF, F_OK) == 0;
+        NSDictionary *vols = off ? nil : [NSDictionary dictionaryWithContentsOfFile:@(VOLFILE)];
+        id mgr = mixMgr();
+        NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
+        NSMutableArray *out = [NSMutableArray array];
+        for (id s in sessions) {
+            @try {
+                if (!isMedia(s)) continue;
+                NSString *d = [s displayID];
+                if (!d) continue;
+                // Mixer stores browser audio under the browser (Always Show uses the app's ID)
+                NSNumber *v = [d isEqualToString:@"com.apple.WebKit.GPU"] ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
+                float target = v ? v.floatValue : 1.0f;
+                if (!off) mixApplySession(s, target);
+                BOOL ducked;
+                @synchronized(mixableLock()) { ducked = [duckSources objectForKey:s] != nil; }
+                int pid = sessionRealPID(s);
+                NSMutableDictionary *row = [@{@"displayID": d, @"name": [s clientName] ?: @"",
+                                 @"pid": @(pid), @"playing": @([s isPlaying] ? 1 : 0),
+                                 @"category": [s audioCategory] ?: @"", @"volume": @(ducked ? target : 1.0f)} mutableCopy];
+                // The app's OWN interruption style (bypassing MixerAudio's restyle): 1/4/8 interrupt others,
+                // anything else (0x10 mix, 0x20 duck) means the app itself asked to play alongside others.
+                // Mixer uses this to keep such sessions (Discord sounds, muted video) out of solo/pin.
+                int realStyle = 8;
+                rawStyle = YES;
+                @try { realStyle = [s interruptionStyle]; } @finally { rawStyle = NO; }
+                row[@"mixes"] = @(!(realStyle == 1 || realStyle == 4 || realStyle == 8));
+                if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
+                    NSString *host = hostBundleOf(s);
+                    if (host.length) row[@"host"] = host;
+                }
+                [out addObject:row];
+            } @catch (...) {
+            }
+        }
+        // kill requests from the mixer UI: force-deactivate the app's sessions
+        // each request is its own file (kill-<uuid>.plist) that is renamed away before it is read,
+        // so a request written mid-cycle is never erased unread. The old shared file is taken the same way.
+        NSMutableArray *kills = [NSMutableArray array];
+        @try {
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSMutableArray *names = [[fm contentsOfDirectoryAtPath:@(MIXDIR) error:nil] mutableCopy] ?: [NSMutableArray array];
+            [names addObject:@"killrequests.plist"];
+            for (NSString *n in names) {
+                if (![n isEqualToString:@"killrequests.plist"] && !([n hasPrefix:@"kill-"] && [n hasSuffix:@".plist"])) continue;
+                NSString *src = [@(MIXDIR) stringByAppendingString:n];
+                NSString *taken = [@(MIXDIR) stringByAppendingFormat:@"taken-%@", n];
+                if (rename(src.UTF8String, taken.UTF8String) != 0) continue;
+                // a request older than 30 s is stale (the user tapped stop long ago); acting on it
+                // could stop a session started since. Drop it unread.
+                struct stat st;
+                BOOL fresh = stat(taken.UTF8String, &st) == 0 && time(NULL) - st.st_mtime <= 30;
+                NSArray *req = fresh ? [NSArray arrayWithContentsOfFile:taken] : nil;
+                unlink(taken.UTF8String);
+                for (id d in req) if ([d isKindOfClass:NSString.class] && ![kills containsObject:d]) [kills addObject:d];
+            }
+        } @catch (NSException *e) { blog(@"VOL kill read exception %@", e.name); }
+        if (kills.count) {
+            for (id s in sessions) {
+                @try {
+                    NSString *d = [s displayID];
+                    if (!d || ![kills containsObject:d]) continue;
+                    if ([s respondsToSelector:@selector(setIsActive:)]) {
+                        typedef void (*SetBoolFn)(id, SEL, BOOL);
+                        ((SetBoolFn)objc_msgSend)(s, @selector(setIsActive:), NO);
+                        blog(@"VOL kill %@", describe(s));
+                    }
+                } @catch (NSException *e) { blog(@"VOL kill exception %@ %@", e.name, e.reason); }
+            }
+        }
+        if (off && !mixerWasOff) {
+            // mixer just turned off: release every duck we still hold
+            @synchronized(mixableLock()) {
+                for (id s in duckSources) {
+                    @try {
+                        typedef void (*UnduckFn)(id, SEL, id, id, id);
+                        ((UnduckFn)objc_msgSend)(mgr, @selector(unduckVolume:sessionCausingUnduck:duckingSource:), s, nil, [duckSources objectForKey:s]);
+                    } @catch (...) {
+                    }
+                }
+                [duckSources removeAllObjects];
+            }
+            blog(@"VOL mixer off, ducks released");
+        }
+        mixerWasOff = off;
+        lastVolumes = vols;
+        NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
+        if (data && (!lastSessionsData || ![data isEqualToData:lastSessionsData])) {
+            lastSessionsData = data;
+            [data writeToFile:@(SESFILE) atomically:YES];
+            notify_post(SESNOTE);
+        }
+    }
+}
+
+static void mixerStart(void) {
+    id mgr = mixMgr();
+    mixerAPI = mgr && [mgr respondsToSelector:@selector(copyMXCoreSessionList)] &&
+               [mgr respondsToSelector:@selector(duckVolume:duckerSession:duckingSource:)] &&
+               [mgr respondsToSelector:@selector(unduckVolume:sessionCausingUnduck:duckingSource:)] &&
+               [mgr respondsToSelector:@selector(updateDuckVolume:duckerSession:duckVolume:duckFadeDuration:)] &&
+               objc_getClass("MXDuckingSource") &&
+               [objc_getClass("MXDuckingSource") instancesRespondToSelector:@selector(initWithType:ID:duckVolume:duckFadeDuration:)];
+    // requests left from before this launch are stale; clear them even if the mixer can't run
+    for (NSString *n in [NSFileManager.defaultManager contentsOfDirectoryAtPath:@(MIXDIR) error:nil]) {
+        if (([n hasPrefix:@"kill-"] || [n hasPrefix:@"taken-"]) && [n hasSuffix:@".plist"])
+            unlink([@(MIXDIR) stringByAppendingString:n].UTF8String);
+    }
+    if (!mixerAPI) { blog(@"VOL mixer API incomplete"); return; }
+    mkdir(MIXDIR, 0777);
+    duckSources = [NSMapTable weakToStrongObjectsMapTable];
+    mixq = dispatch_queue_create("mixer.audio", DISPATCH_QUEUE_SERIAL);
+    int token;
+    notify_register_dispatch(VOLNOTE, &token, mixq, ^(int t) { mixCycle(); });
+    mixTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mixq);
+    dispatch_source_set_timer(mixTimer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), 15 * NSEC_PER_SEC, 1 * NSEC_PER_SEC); // fallback only: hooks drive the real updates
+    dispatch_source_set_event_handler(mixTimer, ^{ mixCycle(); });
+    dispatch_resume(mixTimer);
+    blog(@"VOL mixer running");
+}
+
+%ctor {
+    @autoreleasepool {
+        if (!mxInAudioDaemon() || mxAudioGeneration() != 17) return; // iOS 14-16: MixerAudio15/14 in mediaserverd
+        char build[32] = {0};
+        size_t len = sizeof build - 1;
+        sysctlbyname("kern.osversion", build, &len, NULL, 0);
+        MXImage im;
+        if (!mxMediaExperience(&im, NULL)) { blog(@"build %s: MediaExperience not readable", build); return; }
+        void *fn = mxFindShouldInterrupt(&im);
+        free((void *)im.starts);
+        if (!fn) { blog(@"build %s: CMSUtility_ShouldInterrupt not found", build); return; }
+        MSHookFunction(mxSign(fn), (void *)my_should, (void **)&orig_should);
+        Class c = objc_getClass("MXCoreSession");
+        if (c && [c instancesRespondToSelector:@selector(mixesWithEveryone)] && [c instancesRespondToSelector:@selector(hostProcessAttribution)])
+            %init(Web, MXCoreSession = c);
+        else blog(@"MXCoreSession methods missing");
+        mixerStart();
+        blog(@"loaded in %s, build %s, hook %@", getprogname(), build, orig_should ? @"installed" : @"FAILED");
+    }
+}

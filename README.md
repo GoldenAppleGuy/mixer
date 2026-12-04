@@ -1,0 +1,132 @@
+# Mixer
+
+Mixer lets apps play audio at the same time and gives each one its own controls. A Control Center player has a page for every app that is playing, and a volume mixer has a slider for each. When a new sound starts over another, a button offers to pause the rest. Works on iOS 14 to 17.
+
+![Mixer](images/0-mixer.png)
+
+## Features
+
+### Audio mixing
+
+- **Play together**: a new sound plays alongside the one already playing instead of stopping it. Calls, Siri, alarms, ringtones and recording are left alone.
+- **Chosen Apps**: with Only Chosen Apps on, a sound mixes only when it or the one playing comes from a chosen app.
+- **Never Mix**: these apps interrupt and are interrupted as usual, even when chosen.
+- **Web Audio**: sound from websites can follow its app's setting, count as chosen, or never mix.
+- Enable Audio Mixing turns mixing off without turning off the player and mixer.
+
+### Control Center player
+
+- **A page for every app**: each app playing gets its own page in the Mixer Player module. Swipe between them; each page's buttons control its own app.
+- **Output and mixer buttons** on every page: one picks where the audio plays, the other opens the volume mixer. Long pressing the player opens it too.
+- **Closed apps**: pressing play on an app that is no longer running opens it in the background and starts it, instead of starting Apple Music.
+
+### Volume mixer
+
+- **Volume per app**: a slider for every app playing, each with its own output button.
+- **Always Show**: keeps an app's row while the app is open, so its volume can be set before it plays.
+- **Time Remaining**: shows the time left instead of the length.
+- **Mixer Volumes**: a small Control Center button that opens the mixer on its own.
+
+### Solo button
+
+- When a new sound starts while another plays, a button offers to pause the others.
+- **Auto-Solo** pauses them on its own once the button's ring fills; with **Tap to Mix**, a tap keeps everything playing.
+- **Auto-Solo Apps** pause the others right away. Long press the button to add an app to that list, or swipe the button away.
+- The button can be turned off. Its shape, colors, size, opacity and position can be changed, with a live preview.
+
+### Other
+
+- **Hidden Apps**: no player page or mixer row. Their audio still plays.
+- **Settings** in the Settings app, with a shortcut to Control Center settings for adding the modules.
+
+### RemoteCompanion
+
+With [RemoteCompanion](https://github.com/saihgupr/remotecompanion) 4.5 or later, Mixer adds an add-on there:
+
+- **Actions**: set or change an app's volume, mute it, play, pause or skip in a given app, hide or show an app, turn mixing on or off, switch between all apps and chosen apps, set Web Audio, turn Mixer on or off, and read its status.
+- **Trigger**: an app starting to play, or the last one stopping.
+- **Conditions**: how many apps are playing, and whether mixing is on.
+- **Settings**: Mixer's main settings, on the add-on's page in RemoteCompanion.
+
+### Command line
+
+`mixerctl` controls Mixer from a terminal or a script (the add-on uses it):
+
+```
+mixerctl volume <app> <0-100|up|down|mute|unmute>
+mixerctl play|pause|toggle|next|previous [app]
+mixerctl hide|unhide <app>
+mixerctl mixing [on|off|toggle]
+mixerctl mix [all|chosen]
+mixerctl web [app|chosen|never]
+mixerctl enabled [on|off|toggle]
+mixerctl status | playing | last
+```
+
+`<app>` is an app's name or bundle ID.
+
+## Requirements
+
+- iOS 14 to 17, jailbroken: rootless, roothide or rootful.
+- PreferenceLoader and CCSupport.
+
+## Tested
+
+| Device | iOS | Jailbreak |
+| --- | --- | --- |
+| iPhone 15 | 17.0 | rootless |
+| iPhone 12 mini | 15.4.1 | rootless |
+| iPhone 8 | 14.3 | rootful |
+
+iOS 16 has not been tried. The roothide package builds but has not been run on a device.
+
+## Building
+
+Needs [Theos](https://theos.dev). `./build.sh` builds all three packages into `packages/`:
+
+- `*_iphoneos-arm64.deb`: rootless
+- `*_iphoneos-arm64e.deb`: roothide (needs [roothide's Theos](https://github.com/roothide/theos), at `~/theos-roothide` or `$THEOS_ROOTHIDE`)
+- `*_iphoneos-arm.deb`: rootful
+
+Or one at a time: `make package` (rootless), `make package THEOS=<roothide Theos> THEOS_PACKAGE_SCHEME=roothide` (roothide) or `make package THEOS_PACKAGE_SCHEME=` (rootful).
+
+## Publishing
+
+Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo/) ([GoldenAppleGuy/repo](https://github.com/GoldenAppleGuy/repo)). To publish a new version:
+
+1. Raise `Version` in `control` and add it to the changelog in `tools/depiction.json`; commit.
+2. `./build.sh` (all three packages into `packages/`).
+3. `python3 tools/update_repo.py <checkout of GoldenAppleGuy/repo>`, then commit and push that checkout. The package icon goes in `icons/` there, named after the package.
+4. Tag and release here with the packages attached.
+
+## Layout
+
+| Path | What |
+| --- | --- |
+| `Tweak.x` | SpringBoard: player pages, the volume mixer, the solo button, Now Playing handling, and the commands `mixerctl` sends |
+| `audio/` | Mixing in `audiomxd` (iOS 17) |
+| `audio15/`, `audio14/` | Mixing in `mediaserverd` (iOS 14 to 16) |
+| `app/` | Helper inside media apps: reports each app's own playing state |
+| `playermodule/` | Mixer Player, the Control Center player (CCSupport bundle) |
+| `ccmodule/` | Mixer Volumes, the Control Center volume mixer (CCSupport bundle) |
+| `prefs/` | Settings page (PreferenceLoader bundle) |
+| `ctl/` | `mixerctl` |
+| `layout/` | PreferenceLoader entry, and the RemoteCompanion add-on (`Library/RemoteCompanion/AddOns/mixer.json`) |
+| `art/` | Icon and image scripts |
+| `tools/update_repo.py`, `tools/depiction.json` | Publishing to the package repo, and its Sileo package page |
+
+## How it works
+
+**Mixing.** iOS decides which audio session interrupts which in one daemon: `audiomxd` on iOS 17, `mediaserverd` before that. Mixer hooks that decision (`CMSUtility_ShouldInterrupt`) and answers no when both sessions are ordinary media, so the new sound plays alongside the old one. The daemon reads the Chosen Apps, Never Mix and Web Audio settings from a file SpringBoard writes.
+
+**Control.** MediaRemote sends commands for an app that isn't Now Playing to the Now Playing app instead. While a page is shown, Mixer makes its app Now Playing, so the page's buttons reach it. A helper inside each media app reports the app's own playing state, because MediaRemote keeps listing apps that lost Now Playing as paused.
+
+**Volume.** The audio daemon lowers each app's audio sessions to the level its slider sets, the same way iOS ducks sound under a notification.
+
+## Settings
+
+Stored in the `com.goldenappleguy.mixer` domain.
+
+## License
+
+MIT. See [LICENSE](LICENSE).

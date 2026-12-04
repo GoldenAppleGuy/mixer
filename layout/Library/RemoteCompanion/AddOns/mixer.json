@@ -1,0 +1,157 @@
+{
+  "api": 1,
+  "id": "mixer",
+  "name": "Mixer",
+  "icon": "mixer.png",
+  "requires": ["/Library/MobileSubstrate/DynamicLibraries/Mixer.dylib"],
+  "actions": [
+    {
+      "command": "volume",
+      "name": "App Volume",
+      "icon": "speaker.wave.2.fill",
+      "options": [
+        { "id": "change", "title": "Change", "choices": [
+          { "word": "up", "label": "Up" },
+          { "word": "down", "label": "Down" },
+          { "word": "mute", "label": "Mute" },
+          { "word": "unmute", "label": "Unmute" } ] }
+      ],
+      "input": { "title": "App and Volume", "placeholder": "Spotify 50" },
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "volume", "{input}"], "as": "out", "stopOnError": true, "if": { "var": "change", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "volume", "{input}", "{change}"], "as": "out", "stopOnError": true }
+      ],
+      "banner": { "subtitle": "{out}", "failed": "No such app" }
+    },
+    {
+      "command": "playback",
+      "name": "App Playback",
+      "icon": "playpause.fill",
+      "options": [
+        { "id": "cmd", "title": "Command", "choices": [
+          { "word": "toggle", "label": "Play or Pause" },
+          { "word": "play", "label": "Play" },
+          { "word": "pause", "label": "Pause" },
+          { "word": "next", "label": "Next Track" },
+          { "word": "previous", "label": "Previous Track" } ] }
+      ],
+      "input": { "title": "App", "placeholder": "Now Playing" },
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "toggle", "{input}"], "as": "out", "stopOnError": true, "if": { "var": "cmd", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "{cmd}", "{input}"], "as": "out", "stopOnError": true },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "{cmd}"], "as": "out", "stopOnError": true, "if": { "var": "input", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "toggle"], "as": "out", "stopOnError": true, "if": { "var": "out", "unset": true } }
+      ],
+      "banner": { "subtitle": "{out}", "failed": "No such app" }
+    },
+    {
+      "command": "hide",
+      "name": "Hide App",
+      "icon": "eye.slash.fill",
+      "options": [
+        { "id": "mode", "title": "Mode", "choices": [
+          { "word": "on", "label": "Hide", "value": "hide" },
+          { "word": "off", "label": "Show", "value": "unhide" } ] }
+      ],
+      "input": { "title": "App", "placeholder": "Discord" },
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "hide", "{input}"], "as": "out", "stopOnError": true, "if": { "var": "mode", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "{mode}", "{input}"], "as": "out", "stopOnError": true }
+      ],
+      "banner": { "subtitle": "{out}", "failed": "No such app" }
+    },
+    {
+      "command": "mixing",
+      "name": "Audio Mixing",
+      "icon": "square.stack.3d.up.fill",
+      "options": [
+        { "id": "mode", "title": "Audio Mixing", "choices": [
+          { "word": "toggle", "label": "Toggle" },
+          { "word": "on", "label": "On" },
+          { "word": "off", "label": "Off" } ] }
+      ],
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "mixing", "toggle"], "as": "out", "if": { "var": "mode", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "mixing", "{mode}"], "as": "out" }
+      ],
+      "banner": { "subtitle": "{out}" }
+    },
+    {
+      "command": "mix",
+      "name": "Mix",
+      "icon": "square.stack.3d.down.right.fill",
+      "options": [
+        { "id": "mode", "title": "Mix", "choices": [
+          { "word": "all", "label": "All Apps" },
+          { "word": "chosen", "label": "Chosen Apps" } ] }
+      ],
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "mix", "{mode}"], "as": "out" },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "mix"], "as": "out", "if": { "var": "mode", "unset": true } }
+      ],
+      "banner": { "subtitle": "{out}" }
+    },
+    {
+      "command": "web",
+      "name": "Web Audio",
+      "icon": "safari.fill",
+      "options": [
+        { "id": "mode", "title": "Web Audio", "choices": [
+          { "word": "app", "label": "Same as App" },
+          { "word": "chosen", "label": "Chosen" },
+          { "word": "never", "label": "Never Mix" } ] }
+      ],
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "web", "{mode}"], "as": "out" },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "web"], "as": "out", "if": { "var": "mode", "unset": true } }
+      ],
+      "banner": { "subtitle": "{out}" }
+    },
+    {
+      "command": "turn",
+      "name": "Turn On or Off",
+      "icon": "power",
+      "options": [
+        { "id": "mode", "title": "Mixer", "choices": [
+          { "word": "toggle", "label": "Toggle" },
+          { "word": "on", "label": "On" },
+          { "word": "off", "label": "Off" } ] }
+      ],
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "enabled", "toggle"], "as": "out", "if": { "var": "mode", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "enabled", "{mode}"], "as": "out" }
+      ],
+      "banner": { "subtitle": "{out}" }
+    },
+    {
+      "command": "status",
+      "name": "Status",
+      "icon": "list.bullet",
+      "run": [ { "exec": ["{jbroot}/usr/bin/mixerctl", "status"] } ]
+    }
+  ],
+  "conditions": [
+    { "id": "playing", "name": "Apps Playing", "icon": "play.fill", "type": "number",
+      "notifyState": "com.goldenappleguy.mixer.playing" },
+    { "id": "mixing", "name": "Audio Mixing", "icon": "square.stack.3d.up.fill", "type": "choice",
+      "notifyState": "com.goldenappleguy.mixer.mixing", "choices": { "0": "Off", "1": "On" } }
+  ],
+  "events": [
+    { "notify": "com.goldenappleguy.mixer.playback",
+      "trigger": { "id": "playback", "name": "Playback", "icon": "play.circle.fill",
+                   "states": { "1": "App Started", "0": "All Stopped" } } }
+  ],
+  "settings": [
+    { "id": "enabled", "title": "Enabled", "type": "switch", "default": true,
+      "domain": "com.goldenappleguy.mixer", "key": "Enabled", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "mixing", "title": "Enable Audio Mixing", "type": "switch", "default": true,
+      "domain": "com.goldenappleguy.mixer", "key": "Mixing", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "chosen_only", "title": "Only Chosen Apps", "type": "switch", "default": false,
+      "domain": "com.goldenappleguy.mixer", "key": "MixMode", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "solo_button", "title": "Solo Button", "type": "switch", "default": true,
+      "domain": "com.goldenappleguy.mixer", "key": "SoloButton", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "web", "title": "Web Audio", "type": "choice", "default": 0,
+      "choices": [ { "value": 0, "label": "Same as App" }, { "value": 1, "label": "Chosen" }, { "value": 2, "label": "Never Mix" } ],
+      "domain": "com.goldenappleguy.mixer", "key": "MixWebAudio", "notify": "com.goldenappleguy.mixer/changed" }
+  ]
+}
