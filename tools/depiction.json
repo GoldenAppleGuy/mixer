@@ -9,7 +9,7 @@
       "views": [
         {
           "class": "DepictionMarkdownView",
-          "markdown": "Mixer lets apps play audio at the same time and gives each one its own controls. A Control Center player has a page for every app that is playing, and a volume mixer has a slider for each. When a new sound starts over another, a button offers to pause the rest.\n\n- **Play together**: a new sound plays alongside the one already playing. Calls, Siri, alarms and ringtones are left alone.\n- **Chosen Apps and Never Mix**: limit mixing to chosen apps, or keep some apps out. Sound from websites can be set apart.\n- **A page for every app**: swipe between the apps playing in the Mixer Player module; each page controls its own app, with its own output and mixer buttons.\n- **Volume per app**: a slider for every app playing, each with its own output button. Long press the player or tap its mixer button.\n- **Solo button**: offers to pause the others when a new sound starts, or does it on its own. Its look can be changed, or it can be turned off.\n- **Hidden Apps**: no page or mixer row, while their audio still plays.\n- **Closed apps**: pressing play on an app that is no longer running starts that app, not Apple Music.\n- **RemoteCompanion add-on** (needs RemoteCompanion 4.5 or later): volume, playback and mixing actions, a trigger when an app starts playing, conditions and settings.\n- **mixerctl**: control Mixer from a terminal or a script.\n\nAdd Mixer Player in Control Center settings after installing; Mixer's settings have a shortcut there."
+          "markdown": "Mixer lets apps play audio at the same time and gives each one its own controls. A Control Center player has a page for every app that is playing, and a volume mixer has a slider for each. When a new sound starts over another, a button offers to pause the rest.\n\nMade for iOS 14 to 26, tested on iOS 14, 15 and 17.\n\n- **Play together**: a new sound plays alongside the one already playing. Calls, Siri, alarms and ringtones are left alone.\n- **Chosen Apps and Never Mix**: limit mixing to chosen apps, or keep some apps out. Sound from websites can be set apart.\n- **A page for every app**: swipe between the apps playing in the Mixer Player module; each page controls its own app, with its own output and mixer buttons.\n- **Volume per app**: a slider for every app playing, each with its own output button. Long press the player or tap its mixer button.\n- **Solo button**: offers to pause the others when a new sound starts, or does it on its own. Its look can be changed, or it can be turned off.\n- **Hidden Apps**: no page or mixer row, while their audio still plays.\n- **Closed apps**: pressing play on an app that is no longer running starts that app, not Apple Music.\n- **RemoteCompanion add-on** (needs RemoteCompanion 4.5 or later): volume, playback and mixing actions, a trigger when an app starts playing, conditions and settings.\n- **mixerctl**: control Mixer from a terminal or a script.\n\nAdd Mixer Player in Control Center settings after installing; Mixer's settings have a shortcut there."
         },
         {
           "class": "DepictionSeparatorView"
@@ -26,7 +26,7 @@
         {
           "class": "DepictionTableTextView",
           "title": "Compatibility",
-          "text": "iOS 14 – 17 (rootless, roothide and rootful)"
+          "text": "iOS 14 – 26 (tested on 14, 15 and 17)"
         },
         {
           "class": "DepictionTableTextView",

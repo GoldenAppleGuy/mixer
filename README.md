@@ -1,6 +1,8 @@
 # Mixer
 
-Mixer lets apps play audio at the same time and gives each one its own controls. A Control Center player has a page for every app that is playing, and a volume mixer has a slider for each. When a new sound starts over another, a button offers to pause the rest. Works on iOS 14 to 17.
+Mixer lets apps play audio at the same time and gives each one its own controls. A Control Center player has a page for every app that is playing, and a volume mixer has a slider for each. When a new sound starts over another, a button offers to pause the rest.
+
+**Made for iOS 14 to 26. Tested on iOS 14, 15 and 17.**
 
 ![Mixer](images/0-mixer.png)
 
@@ -67,7 +69,7 @@ mixerctl status | playing | last
 
 ## Requirements
 
-- iOS 14 to 17, jailbroken: rootless, roothide or rootful.
+- iOS 14 to 26, jailbroken: rootless, roothide or rootful.
 - PreferenceLoader and CCSupport.
 
 ## Tested
@@ -78,7 +80,7 @@ mixerctl status | playing | last
 | iPhone 12 mini | 15.4.1 | rootless |
 | iPhone 8 | 14.3 | rootful |
 
-iOS 16 has not been tried. The roothide package builds but has not been run on a device.
+iOS 16 and iOS 18 to 26 have not been tried yet; reports are welcome. The roothide package builds but has not been run on a device.
 
 ## Building
 
@@ -104,7 +106,7 @@ Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo
 | Path | What |
 | --- | --- |
 | `Tweak.x` | SpringBoard: player pages, the volume mixer, the solo button, Now Playing handling, and the commands `mixerctl` sends |
-| `audio/` | Mixing in `audiomxd` (iOS 17) |
+| `audio/` | Mixing in `audiomxd` (iOS 17 and later) |
 | `audio15/`, `audio14/` | Mixing in `mediaserverd` (iOS 14 to 16) |
 | `app/` | Helper inside media apps: reports each app's own playing state |
 | `playermodule/` | Mixer Player, the Control Center player (CCSupport bundle) |
@@ -117,7 +119,7 @@ Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo
 
 ## How it works
 
-**Mixing.** iOS decides which audio session interrupts which in one daemon: `audiomxd` on iOS 17, `mediaserverd` before that. Mixer hooks that decision (`CMSUtility_ShouldInterrupt`) and answers no when both sessions are ordinary media, so the new sound plays alongside the old one. The daemon reads the Chosen Apps, Never Mix and Web Audio settings from a file SpringBoard writes.
+**Mixing.** iOS decides which audio session interrupts which in one daemon: `audiomxd` on iOS 17 and later, `mediaserverd` before that. Mixer hooks that decision (`CMSUtility_ShouldInterrupt`) and answers no when both sessions are ordinary media, so the new sound plays alongside the old one. The daemon reads the Chosen Apps, Never Mix and Web Audio settings from a file SpringBoard writes.
 
 **Control.** MediaRemote sends commands for an app that isn't Now Playing to the Now Playing app instead. While a page is shown, Mixer makes its app Now Playing, so the page's buttons reach it. A helper inside each media app reports the app's own playing state, because MediaRemote keeps listing apps that lost Now Playing as paused.
 
