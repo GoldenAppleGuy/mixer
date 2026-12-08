@@ -15,7 +15,7 @@ static NSHashTable *pips;
 static NSNumber *lastRate;
 static CFAbsoluteTime lastSetAt;
 static BOOL republishing;
-static BOOL stateSet; // once we set playbackState, keep it in step with the app's own rate
+static BOOL stateSet; // a republish set playbackState; the app's next rate change hands it back
 static NSString *logPath;
 static int stateToken = -1;
 static NSString *stateName;
@@ -46,8 +46,13 @@ static void hlog(NSString *fmt, ...) {
     });
 }
 
+// Debounced: the refresh runs once the rate has held for 0.6 s. Refreshing on every change fed a loop in
+// YouTube (rate 1/0 every few ms while playing, a refresh between each flip).
 static void refreshPiPs(void) {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    static volatile int gen;
+    int mine = __sync_add_and_fetch(&gen, 1);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (mine != gen) return;
         NSArray *list;
         @synchronized(pips) { list = pips.allObjects; }
         for (id p in list) { // id: contentSource/invalidatePlaybackState are iOS 15+ (the helper also runs on 14)
@@ -146,9 +151,13 @@ static NSDictionary *commandInfo(void) {
             dispatch_once(&once, ^{ writeq = dispatch_queue_create("com.goldenappleguy.mixer.app.meta", DISPATCH_QUEUE_SERIAL); });
             dispatch_async(writeq, ^{ @try { [m writeToFile:path atomically:YES]; } @catch (...) {} });
         }
-        if (stateSet && rate) {
-            MPNowPlayingPlaybackState st = rate.doubleValue > 0 ? MPNowPlayingPlaybackStatePlaying : MPNowPlayingPlaybackStatePaused;
-            if (self.playbackState != st) { self.playbackState = st; hlog(@"playbackState follows rate %@ -> %lu", rate, (unsigned long)st); }
+        // After a republish set the state, the app's own next report hands it back once: unknown lets MediaRemote go by
+        // the rate again. Setting the state to follow every rate change fed a loop in YouTube (it answers a state change
+        // by changing its rate: play/pause every few ms after a press in the mixer).
+        if (stateSet && rate && lastRate && ![rate isEqualToNumber:lastRate]) {
+            stateSet = NO;
+            self.playbackState = MPNowPlayingPlaybackStateUnknown;
+            hlog(@"rate %@: state handed back", rate);
         }
         lastRate = rate;
     } @catch (...) {}

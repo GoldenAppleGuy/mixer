@@ -46,6 +46,15 @@
       "views": [
         {
           "class": "DepictionSubheaderView",
+          "title": "1.0.2",
+          "useBoldText": true
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "- Fixed YouTube and similar apps switching between playing and paused many times a second after a play or pause press in the volume mixer."
+        },
+        {
+          "class": "DepictionSubheaderView",
           "title": "1.0.1",
           "useBoldText": true
         },
