@@ -133,6 +133,7 @@ Stored in the `com.goldenappleguy.mixer` domain.
 
 ## Credits
 
+- [AudioMix](https://kingpuffdaddi.github.io/depictions/?p=com.kingpuffdaddi.audiomix) by KingPuffdaddi, which plays audio from several apps at once, and [VolumeMixer](https://github.com/brendonjkding/VolumeMixer) by brendonjkding, which gives each app its own volume. Mixer is inspired by both.
 - [CCSupport](https://github.com/opa334/CCSupport) and [AltList](https://github.com/opa334/AltList) by opa334.
 - [PreferenceLoader](https://github.com/DHowett/preferenceloader).
 - [RemoteCompanion](https://github.com/saihgupr/remotecompanion) by saihgupr, which runs the add-on.
