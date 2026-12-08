@@ -92,7 +92,7 @@ static NSDictionary *commandInfo(void) {
             NSMutableString *diag = [NSMutableString string];
             NSDictionary *all = @{@"play": cc.playCommand, @"pause": cc.pauseCommand, @"toggle": cc.togglePlayPauseCommand,
                                   @"stop": cc.stopCommand, @"next": cc.nextTrackCommand, @"prev": cc.previousTrackCommand,
-                                  @"skipF": cc.skipForwardCommand, @"skipB": cc.skipBackwardCommand};
+                                  @"skipF": cc.skipForwardCommand, @"skipB": cc.skipBackwardCommand, @"seek": cc.changePlaybackPositionCommand};
             for (NSString *k in all) {
                 MPRemoteCommand *c = all[k];
                 [diag appendFormat:@"%@=%d/%d ", k, c.enabled, [c respondsToSelector:has] ? ((BOOL (*)(id, SEL))objc_msgSend)(c, has) : -1];
@@ -106,6 +106,7 @@ static NSDictionary *commandInfo(void) {
         BOOL pause = commandLive(cc.pauseCommand) || commandLive(cc.togglePlayPauseCommand);
         BOOL stop = commandLive(cc.stopCommand);
         d[@"canPause"] = @(pause);
+        d[@"canSeek"] = @(commandLive(cc.changePlaybackPositionCommand));
         if (!pause && stop) d[@"canStop"] = @YES;
     } @catch (...) {}
     return d;
@@ -136,14 +137,19 @@ static NSDictionary *commandInfo(void) {
         static NSString *lastMeta;
         NSDictionary *cmds = commandInfo();
         NSString *meta = [NSString stringWithFormat:@"%@|%@|%@", title, artist, cmds];
-        if ((title.length || artist.length) && ![meta isEqualToString:lastMeta]) {
+        // rewritten on a change, and every few minutes anyway: Mixer treats data older than 10 minutes as stale,
+        // and one long episode kept the same title (Overcast lost its skip and seek info mid-episode)
+        static CFAbsoluteTime lastWrite;
+        BOOL changed = ![meta isEqualToString:lastMeta];
+        if ((title.length || artist.length) && (changed || CFAbsoluteTimeGetCurrent() - lastWrite > 240)) {
             lastMeta = [meta copy];
+            lastWrite = CFAbsoluteTimeGetCurrent();
             NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
             NSMutableDictionary *m = [@{@"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
                                 @"title": title ?: @"", @"artist": artist ?: @"",
                                 @"updated": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
             [m addEntriesFromDictionary:cmds];
-            hlog(@"commands %@", cmds);
+            if (changed) hlog(@"commands %@", cmds);
             NSString *path = [docs stringByAppendingPathComponent:@"mixer-meta.plist"];
             // off the caller's thread (often the app's main thread); serial, so the newest title lands last
             static dispatch_queue_t writeq;

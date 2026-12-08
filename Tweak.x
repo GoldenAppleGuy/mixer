@@ -447,6 +447,7 @@ static void msMusicWatchStart(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ unlink(MUSICWATCH_STARTING); });
 }
 
+static int msRunningPID(NSString *bundle);
 static NSDictionary *metaFor(NSString *bundle) {
     // the container scan (every app's Documents folder) runs on a background queue; callers get
     // the last result at once, and an open mixer refreshes when a scan finds something new.
@@ -485,6 +486,17 @@ static NSDictionary *metaFor(NSString *bundle) {
     NSDictionary *d = cache[bundle];
     // stale metadata is worse than none: 10 minutes without a rewrite means the app moved on
     if (d && NSDate.date.timeIntervalSince1970 - [d[@"updated"] doubleValue] < 600) return d;
+    // stale titles are dropped, but what the app's commands allow holds while the same app process runs
+    // (a paused app stops rewriting the file)
+    NSMutableDictionary *caps = nil;
+    if (d && msRunningPID(bundle) > 0) {
+        for (NSString *k in @[@"canPause", @"canStop", @"canSeek", @"skipBack", @"skipForward"]) {
+            if (!d[k]) continue;
+            if (!caps) caps = [(npMetaByBundle[bundle] ?: @{}) mutableCopy];
+            caps[k] = d[k];
+        }
+    }
+    if (caps) return caps;
     // no helper data (Music, other Apple players, web audio): use what MediaRemote reported while
     // THIS app owned Now Playing (filed by refreshNPInfo), or nothing
     return npMetaByBundle[bundle];
@@ -2522,6 +2534,15 @@ static void msOpenApp(NSString *b) {
             [ps addTarget:self action:@selector(progChanged:) forControlEvents:UIControlEventValueChanged];
             [ps addTarget:self action:@selector(progCommit:) forControlEvents:UIControlEventTouchUpInside];
             [ps addTarget:self action:@selector(progCancel:) forControlEvents:UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+            // an app that takes no position changes (Overcast: the command is on, nothing handles it) gets a bar
+            // without a knob, like Apple's player: a drag there only snapped back
+            id canSeek = progID ? metaFor(progID)[@"canSeek"] : nil;
+            NSDictionary *pmeta = progID ? metaFor(progID) : nil;
+            if ([canSeek isKindOfClass:NSNumber.class] && ![canSeek boolValue] && !pmeta[@"skipForward"] && !pmeta[@"skipBack"]) {
+                ps.userInteractionEnabled = NO;
+                [ps setThumbImage:[UIImage new] forState:UIControlStateNormal];
+                [ps setThumbImage:[UIImage new] forState:UIControlStateHighlighted];
+            }
             [content addSubview:ps];
         }
         // output button in each row's top right, over the play button column (iOS routes the whole phone)
@@ -2608,13 +2629,35 @@ static NSString *msTimeText(double t) {
 // Seek goes to the Now Playing app, so another app is made Now Playing first (kept while the mixer is
 // open, the same as the play buttons), then sent once MediaRemote reports it.
 - (void)seekApp:(NSString *)d to:(double)t {
-    if (!pSetElapsedTime) return;
+    if (!pSetElapsedTime && !pSendCommandToPlayerWithResult) return;
     BOOL playing = [self rowPlaying:d];
+    // Apps that take no position changes but do skip by seconds (Overcast) get one skip of the dragged distance:
+    // the skip command carries its interval, and such apps skip by the interval they're sent.
+    NSDictionary *meta = metaFor(d);
+    BOOL noSeek = [meta[@"canSeek"] isKindOfClass:NSNumber.class] && ![meta[@"canSeek"] boolValue];
+    BOOL bySkip = noSeek && (meta[@"skipForward"] || meta[@"skipBack"]);
+    double from = [msProgressFor(d, playing)[@"elapsed"] doubleValue];
     void (^go)(void) = ^{
-        pSetElapsedTime(t);
+        if (bySkip) {
+            double delta = t - from;
+            if (fabs(delta) < 1) return;
+            unsigned int cmd = delta > 0 ? 17 : 18;
+            CFStringRef *key = (CFStringRef *)dlsym(RTLD_DEFAULT, "kMRMediaRemoteOptionSkipInterval");
+            id path = realPathFor(d);
+            NSDictionary *opts = key && *key ? @{(__bridge NSString *)*key: @(fabs(delta))} : nil;
+            if (!opts) { mslog(@"MIXER seek %@ by skip: no interval key", d); return; }
+            // iOS 14 ignores addressed sends; the app is Now Playing by now, so the plain command reaches it
+            if (pSendCommandToPlayer && pSendCommand) pSendCommand(cmd, opts);
+            else if (path && pSendCommandToPlayerWithResult) pSendCommandToPlayerWithResult(cmd, opts, path, 0, mrq, ^(id r) {});
+            else { mslog(@"MIXER seek %@ by skip: no path", d); return; }
+            mslog(@"MIXER seek %@ to %.1f by skipping %.1f s", d, t, delta);
+        } else {
+            if (!pSetElapsedTime) return;
+            pSetElapsedTime(t);
+            mslog(@"MIXER seek %@ to %.1f", d, t);
+        }
         msProgressSeeked(d, t, playing);
         [self updateProgress];
-        mslog(@"MIXER seek %@ to %.1f", d, t);
     };
     if ([overriddenBundle isEqualToString:d] || (!overriddenBundle && [baseNowPlaying isEqualToString:d])) { go(); return; }
     int targetPid = 0;
