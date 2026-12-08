@@ -21,6 +21,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **A page for every app**: each app playing gets its own page in the Mixer Player module. Swipe between them; each page's buttons control its own app.
 - **Output and mixer buttons** on every page: one picks where the audio plays, the other opens the volume mixer. Long pressing the player opens it too.
 - **Closed apps**: pressing play on an app that is no longer running opens it in the background and starts it, instead of starting Apple Music.
+- **Skip buttons**: apps that skip by seconds, such as podcast apps, get back and forward buttons with their own intervals. Live streams that can't pause get a stop button.
 
 ### Volume mixer
 
@@ -34,6 +35,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - When a new sound starts while another plays, a button offers to pause the others.
 - **Auto-Solo** pauses them on its own once the button's ring fills; with **Tap to Mix**, a tap keeps everything playing.
 - **Auto-Solo Apps** pause the others right away. Long press the button to add an app to that list, or swipe the button away.
+- **Cooldown** keeps the button away from an app that played a few seconds ago, such as one paused and played again.
 - The button can be turned off. Its shape, colors, size, opacity and position can be changed, with a live preview.
 
 ### Other

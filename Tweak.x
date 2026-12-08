@@ -99,7 +99,21 @@ static NSDictionary *msPrefsCache;
 static void msReloadPrefs(void) {
     CFPreferencesAppSynchronize(CFSTR("com.goldenappleguy.mixer"));
     CFDictionaryRef values = CFPreferencesCopyMultiple(NULL, CFSTR("com.goldenappleguy.mixer"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
-    msPrefsCache = values ? CFBridgingRelease(values) : @{};
+    NSDictionary *prefs = values ? CFBridgingRelease(values) : @{};
+    // The app lists must be lists: the settings page counts them, and a damaged value (a hand edit) would stop it.
+    // Remove one that isn't, as if it was never set.
+    BOOL fixed = NO;
+    for (NSString *key in @[@"MixWhitelist", @"MixBlacklist", @"HiddenApps", @"MixerAlwaysApps", @"AutoSoloApps"]) {
+        if (!prefs[key] || [prefs[key] isKindOfClass:NSArray.class]) continue;
+        CFPreferencesSetAppValue((__bridge CFStringRef)key, NULL, CFSTR("com.goldenappleguy.mixer"));
+        fixed = YES;
+    }
+    if (fixed) {
+        CFPreferencesAppSynchronize(CFSTR("com.goldenappleguy.mixer"));
+        values = CFPreferencesCopyMultiple(NULL, CFSTR("com.goldenappleguy.mixer"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
+        prefs = values ? CFBridgingRelease(values) : @{};
+    }
+    msPrefsCache = prefs;
 }
 
 static id msPref(NSString *key) {
@@ -125,6 +139,7 @@ static NSString *msVolumesPath(void) {
     return [msSessionsPath().stringByDeletingLastPathComponent stringByAppendingPathComponent:@"volumes.plist"];
 }
 
+static NSDictionary *serviceParentByPID; // MediaPlayer service pid -> app, from MediaRemote's client list (replaced whole)
 static void msWriteMixFilter(void) {
     id white = msPref(@"MixWhitelist"), black = msPref(@"MixBlacklist");
     NSArray *whitelist = [white isKindOfClass:[NSArray class]] ? white : @[];
@@ -159,12 +174,18 @@ static void msWriteMixFilter(void) {
     id webAudio = msPref(@"MixWebAudio");
     NSInteger webAudioMode = [webAudio respondsToSelector:@selector(integerValue)] ? MAX(0, MIN(2, [webAudio integerValue])) : 0;
     id mixing = msPref(@"Mixing");
+    // which app each MediaPlayer service process plays for (iOS leaves the service's sessions without a host),
+    // so Chosen Apps and Never Mix apply to that app
+    NSMutableDictionary *serviceApps = [NSMutableDictionary dictionary];
+    NSDictionary *sp = serviceParentByPID;
+    for (NSNumber *pid in sp) serviceApps[pid.stringValue] = sp[pid];
     NSDictionary *next = @{
         @"Mixing": @(![mixing respondsToSelector:@selector(boolValue)] || [mixing boolValue]),
         @"Whitelist": whitelist,
         @"Blacklist": blacklist,
         @"WebAudio": @(webAudioMode),
         @"AppPaths": [appPaths copy],
+        @"ServiceApps": serviceApps,
     };
     static NSDictionary *lastWritten;
     if (!lastWritten) lastWritten = [NSDictionary dictionaryWithContentsOfFile:@(MIXFILTERP)] ?: @{};
@@ -248,6 +269,41 @@ static NSTimeInterval npInfoAt;
 // fetch the info, ask again; keep the info only if the same app owned Now Playing throughout, and file it
 // under THAT app. (Before 1.7.8 the info was filed under Mixer's idea of the owner, which lagged
 // overrides/pins and gave Discord Music's track, Apollo YouTube's title, etc.)
+// Apple's MediaPlayer service plays for apps that use a MusicKit queue player (Apple Music Classical). Its audio
+// sessions and its MediaRemote player carry the service's ID; Mixer shows them as the app they play for.
+static NSString *const kPlayerService = @"com.apple.MediaPlayer.RemotePlayerService";
+static void msSyncServiceVolumeFile(void);
+
+static NSString *msNameOf(NSString *b);
+// The audio session list, with the service's sessions under the app they play for (rawID keeps the
+// service's ID, which MixerAudio still reads volumes by).
+static NSArray *msLoadSessions(void) {
+    NSArray *raw = [NSArray arrayWithContentsOfFile:msSessionsPath()];
+    if (!raw) return nil;
+    NSDictionary *parents = serviceParentByPID;
+    NSMutableArray *out = [NSMutableArray arrayWithCapacity:raw.count];
+    for (NSDictionary *x in raw) {
+        if (![x isKindOfClass:NSDictionary.class] || ![x[@"displayID"] isEqual:kPlayerService]) { [out addObject:x]; continue; }
+        NSString *app = [x[@"host"] isKindOfClass:NSString.class] ? x[@"host"] : nil;
+        if (!app.length) app = parents[x[@"pid"]];
+        if (!app.length && [x[@"hostPID"] intValue] > 0 && NSThread.isMainThread) {
+            @try {
+                id ctl = [objc_getClass("SBApplicationController") performSelector:@selector(sharedInstance)];
+                id a = [ctl respondsToSelector:@selector(applicationWithPid:)] ? ((id (*)(id, SEL, int))objc_msgSend)(ctl, @selector(applicationWithPid:), [x[@"hostPID"] intValue]) : nil;
+                if ([a respondsToSelector:@selector(bundleIdentifier)]) app = [a performSelector:@selector(bundleIdentifier)];
+            } @catch (NSException *e) {
+            }
+        }
+        if (!app.length) { [out addObject:x]; continue; }
+        NSMutableDictionary *m = [x mutableCopy];
+        m[@"displayID"] = app;
+        m[@"rawID"] = kPlayerService;
+        [m removeObjectForKey:@"host"];
+        [out addObject:m];
+    }
+    return out;
+}
+
 static NSMutableDictionary *npMetaByBundle; // main thread only: bundle -> {title, artist}
 static NSMutableDictionary *npProgByBundle; // bundle -> {elapsed, duration, at, rate} from MediaRemote while Now Playing
 static NSMutableDictionary *npArtByBundle; // main thread, bundle -> artwork NSData (from MediaRemote while that app was Now Playing)
@@ -258,7 +314,7 @@ static NSString *bundleForNPPID(int pid) {
         if (![item[@"stock"] boolValue] && [item[@"pid"] intValue] == pid && [item[@"bundleID"] length]) return item[@"bundleID"];
     NSString *parent = webkitParentByPID[@(pid)];
     if (parent.length) return parent;
-    NSArray *ss = [NSArray arrayWithContentsOfFile:msSessionsPath()];
+    NSArray *ss = msLoadSessions();
     for (NSDictionary *x in ss) {
         if ([x[@"pid"] intValue] != pid) continue;
         if ([x[@"host"] length]) return x[@"host"];
@@ -315,6 +371,80 @@ static void refreshNPInfo(void) {
             });
         });
     });
+}
+
+// Apple Music's title and position while another app is Now Playing. MediaRemote's info covers only the Now
+// Playing app, and Music has no in-app helper (it doesn't publish through MPNowPlayingInfoCenter), so a song
+// change in a Music that wasn't Now Playing went unseen. MediaPlayer's system player is Music's own queue and
+// says when its song changes; SpringBoard may read it (kTCCServiceMediaLibrary). Started the first time Music
+// is listed. A crash while starting it leaves STARTING behind, and the next SpringBoard skips it.
+#define MUSICWATCH_STARTING STATEDIR "/musicwatch.starting"
+#define MUSICWATCH_OFF STATEDIR "/musicwatch.off"
+@interface NSObject (MixerMediaItem)
+- (id)valueForProperty:(NSString *)property;
+@end
+static id msSystemPlayer;
+static void msMusicRead(NSString *why) {
+    @try {
+        id p = msSystemPlayer;
+        if (!p) return;
+        id item = [p performSelector:@selector(nowPlayingItem)];
+        if (!item || ![item respondsToSelector:@selector(valueForProperty:)]) return;
+        NSString *title = [item valueForProperty:@"title"];
+        NSString *artist = [item valueForProperty:@"artist"];
+        NSNumber *duration = [item valueForProperty:@"playbackDuration"];
+        if (![title isKindOfClass:NSString.class] || !title.length) return;
+        double elapsed = ((double (*)(id, SEL))objc_msgSend)(p, @selector(currentPlaybackTime));
+        NSInteger state = ((NSInteger (*)(id, SEL))objc_msgSend)(p, @selector(playbackState)); // 1 playing
+        if (!npMetaByBundle) npMetaByBundle = [NSMutableDictionary dictionary];
+        NSDictionary *meta = @{@"title": title, @"artist": [artist isKindOfClass:NSString.class] ? artist : @""};
+        if (![npMetaByBundle[@"com.apple.Music"] isEqualToDictionary:meta]) {
+            npMetaByBundle[@"com.apple.Music"] = meta;
+            [npArtByBundle removeObjectForKey:@"com.apple.Music"]; // the old song's cover; MediaRemote refills it
+            mslog(@"MUSIC %@: %@ — %@", why, title, meta[@"artist"]);
+        }
+        if ([duration isKindOfClass:NSNumber.class] && duration.doubleValue > 0 && isfinite(elapsed)) {
+            if (!npProgByBundle) npProgByBundle = [NSMutableDictionary dictionary];
+            npProgByBundle[@"com.apple.Music"] = @{@"elapsed": @(MAX(0, elapsed)), @"duration": duration,
+                                                   @"at": @(NSDate.date.timeIntervalSince1970), @"rate": @(state == 1 ? 1 : 0)};
+        }
+        if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
+    } @catch (NSException *e) {
+        mslog(@"MUSIC read exception %@", e.name);
+    }
+}
+static void msMusicWatchStart(void) {
+    static BOOL tried;
+    if (tried || !NSThread.isMainThread) return;
+    tried = YES;
+    if (access(MUSICWATCH_OFF, F_OK) == 0) { mslog(@"MUSIC watch off (switch file)"); return; }
+    if (access(MUSICWATCH_STARTING, F_OK) == 0) {
+        mslog(@"MUSIC watch skipped: SpringBoard stopped while starting it last time");
+        [@"" writeToFile:@MUSICWATCH_OFF atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        unlink(MUSICWATCH_STARTING);
+        return;
+    }
+    [@"" writeToFile:@MUSICWATCH_STARTING atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    @try {
+        dlopen("/System/Library/Frameworks/MediaPlayer.framework/MediaPlayer", RTLD_NOW);
+        Class c = NSClassFromString(@"MPMusicPlayerController");
+        msSystemPlayer = [c respondsToSelector:@selector(systemMusicPlayer)] ? [c performSelector:@selector(systemMusicPlayer)] : nil;
+        if (msSystemPlayer) {
+            [msSystemPlayer performSelector:@selector(beginGeneratingPlaybackNotifications)];
+            for (NSString *name in @[@"MPMusicPlayerControllerNowPlayingItemDidChangeNotification", @"MPMusicPlayerControllerPlaybackStateDidChangeNotification"]) {
+                NSString *why = [name containsString:@"Item"] ? @"song" : @"state";
+                [[NSNotificationCenter defaultCenter] addObserverForName:name object:msSystemPlayer queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+                    msMusicRead(why);
+                }];
+            }
+            msMusicRead(@"start");
+        }
+        mslog(@"MUSIC watch %@", msSystemPlayer ? @"started" : @"unavailable");
+    } @catch (NSException *e) {
+        mslog(@"MUSIC watch exception %@", e.name);
+    }
+    // SpringBoard survived the start: clear the marker a little later (a crash can come a moment after)
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ unlink(MUSICWATCH_STARTING); });
 }
 
 static NSDictionary *metaFor(NSString *bundle) {
@@ -387,8 +517,11 @@ static void applyOverride(NSString *bundle) {
     if (bundle && access(OVERRIDEOFF, F_OK) == 0) bundle = nil;
     if ((bundle == overriddenBundle) || [bundle isEqualToString:overriddenBundle]) return;
     @try {
-        pSetOverriddenNowPlayingApplication(bundle);
-        mslog(@"OVERRIDE %@ (was %@)", bundle ?: @"cleared", overriddenBundle ?: @"none");
+        // an app playing through Apple's MediaPlayer service is Now Playing as the service
+        NSString *target = bundle;
+        for (NSDictionary *item in appList) if ([item[@"service"] boolValue] && [item[@"bundleID"] isEqualToString:bundle]) { target = kPlayerService; break; }
+        pSetOverriddenNowPlayingApplication(target);
+        mslog(@"OVERRIDE %@ (was %@)%@", bundle ?: @"cleared", overriddenBundle ?: @"none", target != bundle ? @" via the MediaPlayer service" : @"");
         overriddenBundle = [bundle copy];
         if (bundle) {
             // Ask the app (Mixer app helper) to report its state again, then refresh the page.
@@ -537,6 +670,14 @@ static void soloHide(BOOL animated) {
     soloCandidate = nil; soloCandidateApp = nil;
 }
 
+// Live streams (ATC radio) turn off pause; the app's own command list (from the in-app helper) says so,
+// and stop takes its place when the app offers it. 1 pause, 3 stop.
+static unsigned int msPauseCommandFor(NSString *b) {
+    NSDictionary *m = b.length ? metaFor(b) : nil;
+    if ([m[@"canPause"] isKindOfClass:NSNumber.class] && ![m[@"canPause"] boolValue] && [m[@"canStop"] boolValue]) return 3;
+    return 1;
+}
+
 static void soloPauseOthers(NSString *candidate) {
     if (!soloLastPlayingSet) return;
     NSMutableArray *targets = [NSMutableArray array];
@@ -552,10 +693,11 @@ static void soloPauseOthers(NSString *candidate) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((i * 0.7) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             applyOverride(d);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (pSendCommandToPlayer && pSendCommand) { pSendCommand(1, nil); return; } // iOS 14: plain, after the override
+                unsigned int pc = msPauseCommandFor(d);
+                if (pSendCommandToPlayer && pSendCommand) { pSendCommand(pc, nil); return; } // iOS 14: plain, after the override
                 if (!pSendCommandToPlayerWithResult) return;
-                if (path) pSendCommandToPlayerWithResult(1, nil, path, 0, mrq, ^(id r) {});
-                else pSendCommandToPlayerWithResult(1, nil, nil, 0, mrq, ^(id r) {});
+                if (path) pSendCommandToPlayerWithResult(pc, nil, path, 0, mrq, ^(id r) {});
+                else pSendCommandToPlayerWithResult(pc, nil, nil, 0, mrq, ^(id r) {});
             });
         });
     }
@@ -811,7 +953,7 @@ static void msPublishPlaying(NSSet *now) {
     notify_post("com.goldenappleguy.mixer.playing");
     if (started.count) {
         NSString *b = started.anyObject;
-        msLastStarted = [b isEqualToString:@"com.apple.WebKit.GPU"] ? @"Web Audio" : msAppName(b);
+        msLastStarted = msNameOf(b);
         notify_set_state(eventToken, 1);
         notify_post("com.goldenappleguy.mixer.playback");
         mslog(@"ADDON started %@ (playing %lu)", b, (unsigned long)now.count);
@@ -824,7 +966,7 @@ static void msPublishPlaying(NSSet *now) {
 
 static void soloEvaluate(void) {
     if (msOff()) return;
-    NSArray *sessions = [NSArray arrayWithContentsOfFile:msSessionsPath()];
+    NSArray *sessions = msLoadSessions();
     {
         NSMutableDictionary *sp = [NSMutableDictionary dictionary];
         for (NSDictionary *s in sessions) {
@@ -855,8 +997,13 @@ static void soloEvaluate(void) {
     if (!soloPlayingBefore) soloPlayingBefore = [NSMutableSet set];
     if (!soloLastPlayingAt) soloLastPlayingAt = [NSMutableDictionary dictionary];
     NSTimeInterval nowT = NSDate.date.timeIntervalSince1970;
+    // the last time each app was seen playing: now for those playing, and the moment it stopped for those
+    // that just stopped (an app that played for an hour and paused a second ago played a second ago)
+    for (NSString *d in soloPlayingBefore) if (![now containsObject:d]) soloLastPlayingAt[d] = @(nowT);
     NSDictionary *playingAtBefore = [soloLastPlayingAt copy];
     for (NSString *d in now) soloLastPlayingAt[d] = @(nowT);
+    // Settings > Solo > Cooldown: an app that played this recently isn't new (pause and play again)
+    double cooldown = soloPrefNumber(@"SoloCooldown", 5, 0, 60);
     // pin maintenance: keep the pin in force, drop dead pins, follow the music when only one stream keeps playing
     if (npPin && [now containsObject:npPin] && !overriddenBundle) applyOverride(npPin);
     if (npPin && ![now containsObject:npPin]) {
@@ -884,7 +1031,7 @@ static void soloEvaluate(void) {
     for (NSString *d in now) {
         NSNumber *lastAt = playingAtBefore[d];
         if ([soloPlayingBefore containsObject:d]) continue;
-        if (lastAt && nowT - lastAt.doubleValue <= 5.0) continue;
+        if (lastAt && nowT - lastAt.doubleValue <= cooldown) { mslog(@"newcomer %@ ignored: played %.1f s ago (cooldown %.0f s)", d, nowT - lastAt.doubleValue, cooldown); continue; }
         if (now.count < 2) continue;
         NSNumber *supPin = soloSuppressUntil[d];
         if (supPin && nowT < supPin.doubleValue) { mslog(@"newcomer %@ ignored: started by the user from Control Center or the mixer", d); continue; }
@@ -968,7 +1115,7 @@ static void soloEvaluate(void) {
 
 // The playing truth, same as solo detection uses: sessions.plist playing flag + live pid.
 static NSSet *msPlayingBundles(void) {
-    NSArray *sessions = [NSArray arrayWithContentsOfFile:msSessionsPath()];
+    NSArray *sessions = msLoadSessions();
     NSMutableSet *out = [NSMutableSet set];
     for (NSDictionary *s in sessions) {
         NSString *d = s[@"displayID"];
@@ -998,6 +1145,15 @@ static int msRunningPID(NSString *bundle) {
 static BOOL userDrivenSelection;
 
 static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParents) {
+    // An app playing through Apple's MediaPlayer service can also be a client of its own: one page, the
+    // service's, since that is where its playback is
+    NSMutableSet *viaService = [NSMutableSet set];
+    for (NSDictionary *item in items) if ([item[@"service"] boolValue]) [viaService addObject:item[@"bundleID"]];
+    if (viaService.count) {
+        NSMutableArray *kept = [NSMutableArray array];
+        for (NSDictionary *item in items) if ([item[@"service"] boolValue] || ![viaService containsObject:item[@"bundleID"]]) [kept addObject:item];
+        items = kept;
+    }
     NSMutableArray *sorted = [[items sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"pid"] compare:b[@"pid"]];
     }] mutableCopy];
@@ -1005,7 +1161,7 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
     // pages come from. An app earns a page only while it is playing per its own published state,
     // or still holds a live audio session (paused-but-resumable). The real Now Playing app is
     // always kept regardless, since it anchors page 0.
-    NSArray *liveSessions = [NSArray arrayWithContentsOfFile:msSessionsPath()];
+    NSArray *liveSessions = msLoadSessions();
     NSMutableSet *live = [NSMutableSet set];
     NSMutableSet *livePlayers = [NSMutableSet set]; // live MediaPlayback sessions that interrupt others
     NSMutableSet *playingPlayers = [NSMutableSet set];
@@ -1054,12 +1210,29 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
         [sorted insertObject:nowItem atIndex:0];
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        // MediaRemote can name the Now Playing pid before its client list has the client (a player service
+        // starting up). Look again shortly, a few times, so the page doesn't wait for Control Center to open.
+        static int retryPID, retries;
+        if (nowPID > 0 && !nowItem && !excludedParents[@(nowPID)]) {
+            if (retryPID != nowPID) { retryPID = nowPID; retries = 0; }
+            if (retries < 3) {
+                retries++;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ refreshAppList(); });
+            }
+        }
         // Page 0 is the real Now Playing app: the one before any override Mixer applied.
         if (!overriddenBundle) {
             baseNowPlaying = [nowItem[@"bundleID"] copy];
             baseNowPlayingKnown = YES;
             stockOwnerBundle = nowItem ? [nowItem[@"bundleID"] copy] : [excludedParents[@(nowPID)] copy];
-            webkitParentByPID = excludedParents; // MediaRemote's client pid IS the WebKit GPU pid: the freshest host map
+        }
+        // MediaRemote's client pid IS the WebKit GPU pid: the freshest host map. Kept up to date during an
+        // override too (a pin transfer to web audio overrides at once, which left the row named "Web").
+        {
+            NSMutableDictionary *merged = [NSMutableDictionary dictionary];
+            for (NSNumber *k in webkitParentByPID) if (kill(k.intValue, 0) == 0) merged[k] = webkitParentByPID[k];
+            [merged addEntriesFromDictionary:excludedParents];
+            webkitParentByPID = merged;
         }
         NSDictionary *head = nil;
         // while Control Center is open, page 0 keeps the app it showed when CC opened, even if iOS moves
@@ -1093,6 +1266,13 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
         NSMutableArray *ordered = [NSMutableArray array];
         if (head) [ordered addObject:head];
         [ordered addObjectsFromArray:rest];
+        for (NSDictionary *item in ordered) if ([item[@"bundleID"] isEqualToString:@"com.apple.Music"]) { msMusicWatchStart(); break; }
+        for (NSUInteger i = 0; i < ordered.count; i++) {
+            if (![ordered[i][@"service"] boolValue]) continue;
+            NSMutableDictionary *named = [ordered[i] mutableCopy];
+            named[@"displayName"] = msAppName(named[@"bundleID"]); // SpringBoard's app list: main thread only
+            ordered[i] = named;
+        }
         appList = [ordered copy];
         dispatch_async(dispatch_get_main_queue(), ^{ [(id)activeMixerView performSelector:@selector(refresh)]; });
         NSMutableArray *names = [NSMutableArray array];
@@ -1105,6 +1285,36 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
 // web play/pause to this client directly: a bare command there sometimes went to iOS's default player instead
 // (launched Spotify) even while web audio was Now Playing.
 static NSDictionary *webClientByPID;
+static NSSet *mrClientBundles; // every app with a MediaRemote client, listed or not (replaced whole)
+
+// The app a WebKit process works for, from RunningBoard: web processes are hosted by their app. Needed when
+// MediaRemote has no client for the page (it hasn't played since the app opened) and iOS 17.0 leaves the
+// audio session's host attribution empty. Main thread (SBApplicationController); cached per pid.
+static NSString *msWebHostByRBS(int pid) {
+    if (pid <= 0 || ![NSThread isMainThread]) return nil;
+    static NSMutableDictionary *cache;
+    if (!cache) cache = [NSMutableDictionary dictionary];
+    id hit = cache[@(pid)];
+    if (hit) return [hit isKindOfClass:NSString.class] ? hit : nil;
+    NSString *bundle = nil;
+    @try {
+        Class pidCls = objc_getClass("RBSProcessIdentifier"), handleCls = objc_getClass("RBSProcessHandle");
+        id ident = pidCls ? ((id (*)(id, SEL, int))objc_msgSend)(pidCls, NSSelectorFromString(@"identifierWithPid:"), pid) : nil;
+        id handle = ident ? ((id (*)(id, SEL, id, id *))objc_msgSend)(handleCls, NSSelectorFromString(@"handleForIdentifier:error:"), ident, NULL) : nil;
+        id host = [handle respondsToSelector:NSSelectorFromString(@"hostProcess")] ? [handle valueForKey:@"hostProcess"] : nil;
+        int hpid = [host respondsToSelector:NSSelectorFromString(@"pid")] ? ((int (*)(id, SEL))objc_msgSend)(host, NSSelectorFromString(@"pid")) : 0;
+        if (hpid > 0) {
+            Class ac = objc_getClass("SBApplicationController");
+            id ctl = ac ? ((id (*)(id, SEL))objc_msgSend)(ac, @selector(sharedInstance)) : nil;
+            id app = [ctl respondsToSelector:@selector(applicationWithPid:)] ? ((id (*)(id, SEL, int))objc_msgSend)(ctl, @selector(applicationWithPid:), hpid) : nil;
+            if ([app respondsToSelector:@selector(bundleIdentifier)]) bundle = [app bundleIdentifier];
+        }
+        mslog(@"web pid %d hosted by pid %d (%@)", pid, hpid, bundle ?: @"unknown");
+    } @catch (NSException *e) { mslog(@"web host lookup exception %@", e.name); }
+    for (NSNumber *k in [cache.allKeys copy]) if (kill(k.intValue, 0) != 0) [cache removeObjectForKey:k];
+    cache[@(pid)] = bundle ?: (id)NSNull.null;
+    return bundle;
+}
 static BOOL msWebAddressedSend(unsigned int cmd, int pid) {
     if (!pSendCommandToPlayer || !pSendCommandToPlayerWithResult || !pGetLocalOrigin) return NO; // iOS 14 only
     id client = pid > 0 ? webClientByPID[@(pid)] : nil;
@@ -1135,11 +1345,19 @@ static void refreshAppList(void) {
             @autoreleasepool {
                 NSMutableDictionary *excludedParents = [NSMutableDictionary dictionary];
                 NSMutableDictionary *webClients = [NSMutableDictionary dictionary];
+                NSMutableDictionary *serviceParents = [NSMutableDictionary dictionary];
                 if (!clients || ![clients isKindOfClass:NSArray.class]) {
                     mslog(@"refresh: bad clients");
                     finalizeList(@[], nowPID, nil);
                     return;
                 }
+                NSMutableSet *clientBundles = [NSMutableSet set];
+                for (id client in clients) {
+                    NSString *cb = pClientGetBundleIdentifier ? pClientGetBundleIdentifier(client) : nil;
+                    if (cb.length) [clientBundles addObject:cb];
+                }
+                NSSet *clientSet = [clientBundles copy];
+                dispatch_async(dispatch_get_main_queue(), ^{ mrClientBundles = clientSet; });
                 NSMutableArray *items = [NSMutableArray array];
                 __block NSInteger pending = 0;
                 id origin = pGetLocalOrigin();
@@ -1148,7 +1366,15 @@ static void refreshAppList(void) {
                     NSString *parent = pClientGetParentAppBundleIdentifier ? pClientGetParentAppBundleIdentifier(client) : nil;
                     int pid = pClientGetProcessIdentifier ? pClientGetProcessIdentifier(client) : -1;
                     NSString *display = pClientGetDisplayName ? pClientGetDisplayName(client) : nil;
-                    if (!bundle.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"] || parent.length) {
+                    // Apple's MediaPlayer service playing for an app (Apple Music Classical) is that app's page;
+                    // its player is where the app's commands go
+                    BOOL service = parent.length && [bundle isEqualToString:kPlayerService];
+                    if (service) {
+                        if (pid > 0) serviceParents[@(pid)] = parent;
+                        bundle = parent;
+                        display = nil;
+                    }
+                    if (!bundle.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"] || (parent.length && !service)) {
                         if (parent.length && pid > 0) excludedParents[@(pid)] = parent;
                         if (pid > 0 && (parent.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"])) webClients[@(pid)] = client;
                         if (bundle.length) mslog(@"excluded %@ parent=%@", bundle, parent ?: @"");
@@ -1166,7 +1392,9 @@ static void refreshAppList(void) {
                                 id player = players.firstObject;
                                 NSString *playerID = pPlayerGetIdentifier ? pPlayerGetIdentifier(player) : nil;
                                 if (playerID.length) {
-                                    [items addObject:@{@"bundleID": bundle, @"playerID": playerID, @"pid": @(pid), @"displayName": display ?: bundle, @"client": client, @"player": player}];
+                                    NSMutableDictionary *item = [@{@"bundleID": bundle, @"playerID": playerID, @"pid": @(pid), @"displayName": display ?: bundle, @"client": client, @"player": player} mutableCopy];
+                                    if (service) item[@"service"] = @YES;
+                                    [items addObject:item];
                                 } else mslog(@"excluded %@ no player identifier", bundle);
                             } else mslog(@"excluded %@ no player", bundle);
                             pending--;
@@ -1175,6 +1403,10 @@ static void refreshAppList(void) {
                     });
                 }
                 NSDictionary *wc = [webClients copy];
+                NSDictionary *sp = [serviceParents copy];
+                BOOL changed = ![sp isEqualToDictionary:serviceParentByPID ?: @{}];
+                serviceParentByPID = sp;
+                if (changed) dispatch_async(dispatch_get_main_queue(), ^{ msSyncServiceVolumeFile(); msWriteMixFilter(); });
                 dispatch_async(dispatch_get_main_queue(), ^{ webClientByPID = wc; });
                 if (pending == 0) finalizeList(items, nowPID, [excludedParents copy]);
             }
@@ -1269,6 +1501,28 @@ static BOOL msSendToBrowser(unsigned int cmd, NSString *host) {
 #define AVOLNOTE "com.goldenappleguy.mixer.audio.volumes"
 #define MIXEROFFPATH STATEDIR "/mixer.off"
 
+// MixerAudio can't tell which app a MediaPlayer service session plays for (the service leaves its host
+// attribution empty), so it reads the service's key: keep that key at the volume of the app the service plays
+// for now, whichever way the app's volume was set (slider, mixerctl, the RemoteCompanion add-on).
+static void msSyncServiceVolume(NSMutableDictionary *vols) {
+    NSSet *apps = [NSSet setWithArray:serviceParentByPID.allValues ?: @[]];
+    if (apps.count != 1) return; // none, or several apps at once: leave the key as the slider last set it
+    NSNumber *v = vols[apps.anyObject];
+    if (v) vols[kPlayerService] = v;
+    else [vols removeObjectForKey:kPlayerService];
+}
+static void msSyncServiceVolumeFile(void) {
+    dispatch_async(fileq, ^{
+        @try {
+            NSDictionary *before = [NSDictionary dictionaryWithContentsOfFile:@(VOLFILEP)] ?: @{};
+            NSMutableDictionary *vols = [before mutableCopy];
+            msSyncServiceVolume(vols);
+            if ([vols isEqualToDictionary:before]) return;
+            [[vols copy] writeToFile:@(VOLFILEP) atomically:YES];
+            notify_post(AVOLNOTE);
+        } @catch (NSException *e) {}
+    });
+}
 static void mixerWriteVolumeKeys(NSArray *keys, float v) {
     dispatch_async(fileq, ^{
         @try {
@@ -1278,6 +1532,7 @@ static void mixerWriteVolumeKeys(NSArray *keys, float v) {
                 if (v < 0.999f) vols[k] = @(v);
                 else [vols removeObjectForKey:k];
             }
+            msSyncServiceVolume(vols);
             [[vols copy] writeToFile:@(VOLFILEP) atomically:YES];
             notify_post(AVOLNOTE);
         } @catch (NSException *e) { mslog(@"mixer write exception %@", e.name); }
@@ -1289,6 +1544,14 @@ static void mixerWriteVolumeRow(NSDictionary *row, float v) {
     mixerWriteVolumeKeys(keys, v);
 }
 
+
+// Marks a press Mixer is about to send (time in ms on a Darwin state), so other SpringBoard tweaks that take over
+// play presses (Zefy Reborn's Quick Play) can leave Mixer's presses for the app they're meant for.
+static void msMarkPress(void) {
+    static int token = -1;
+    if (token < 0 && notify_register_check("com.goldenappleguy.mixer.press", &token) != NOTIFY_STATUS_OK) { token = -1; return; }
+    notify_set_state(token, (uint64_t)(NSDate.date.timeIntervalSince1970 * 1000));
+}
 
 static NSString *mixerOverride, *mixerOverridePrev;
 static NSMutableDictionary *pendingPlay; // displayID -> {@"playing", @"at"}: optimistic state until scans converge
@@ -1478,6 +1741,10 @@ static void msOpenApp(NSString *b) {
     } @catch (NSException *e) { mslog(@"open %@ exception %@", b, e.name); }
 }
 
+@class MSMediaBridge;
+@interface NSObject (MSMediaBridgePlaying)
++ (BOOL)isPlaying:(NSString *)b;
+@end
 @interface MSMixerView : UIView <UIGestureRecognizerDelegate>
 @property (nonatomic, copy) NSArray *rowsData;
 @property (nonatomic, copy) NSDictionary *vols;
@@ -1486,6 +1753,8 @@ static void msOpenApp(NSString *b) {
 @property (nonatomic) BOOL openRefreshScheduled;
 @property (nonatomic, strong) NSTimer *progressTimer;
 @property (nonatomic, copy) NSString *seekingID; // row being scrubbed: its bar follows the finger, not the clock
+@property (nonatomic, strong) UIScrollView *rowsView; // the rows scroll when they don't fit (landscape, many apps)
+@property (nonatomic, strong) UIView *rowsContent;    // the rows, inside rowsView; replaced on each rebuild
 - (void)msModuleDidExpand;
 - (void)msModuleDidCollapse;
 @end
@@ -1636,7 +1905,7 @@ static void msOpenApp(NSString *b) {
 - (void)refresh {
     refreshNPInfo();
     @try {
-        NSArray *sessions = [NSArray arrayWithContentsOfFile:msSessionsPath()];
+        NSArray *sessions = msLoadSessions();
         NSMutableDictionary *vols = [[NSDictionary dictionaryWithContentsOfFile:@(VOLFILEP)] mutableCopy] ?: [NSMutableDictionary dictionary];
         NSMutableArray *rows = [NSMutableArray array];
         NSMutableDictionary *byID = [NSMutableDictionary dictionary];
@@ -1644,7 +1913,7 @@ static void msOpenApp(NSString *b) {
         for (NSDictionary *s in sessions) { // one app can hold several sessions (one playing, one idle): merge
             NSString *d = s[@"displayID"];
             if (!d) continue;
-            NSString *rawD = d;
+            NSString *rawD = [s[@"rawID"] isKindOfClass:NSString.class] ? s[@"rawID"] : d;
             if ([d hasPrefix:@"com.apple.WebKit.WebContent"]) {
                 // iOS 14 has no WebKit GPU process: web audio plays in the page's WebContent process. Its
                 // playing or media session joins the Web row; idle ambient sessions (every page has one) don't.
@@ -1660,7 +1929,7 @@ static void msOpenApp(NSString *b) {
             if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
                 // the MediaRemote client enumeration knows which browser owns each WebKit GPU pid; trust it
                 // over audiomxd's attribution (often missing on playing sessions) and over stale idle sessions
-                NSString *shost = webkitParentByPID[@(spid)] ?: s[@"host"];
+                NSString *shost = webkitParentByPID[@(spid)] ?: s[@"host"] ?: msWebHostByRBS(spid);
                 if (shost.length && ([s[@"playing"] boolValue] || !m[@"host"])) m[@"host"] = shost;
             }
             // browser audio is set per browser (the key Always Show uses), falling back to the shared WebKit key
@@ -1676,6 +1945,10 @@ static void msOpenApp(NSString *b) {
                 if (sh.length && ![sh isEqualToString:@"com.apple.SafariViewService"] && ![keys containsObject:sh]) [keys addObject:sh];
                 if (![keys containsObject:rawD]) [keys addObject:rawD]; // iOS 14's MixerAudio reads the WebContent key
                 m[@"volKeys"] = keys;
+            } else if (![rawD isEqualToString:d]) {
+                // an app playing through Apple's MediaPlayer service: MixerAudio reads the app's key, or the
+                // service's when it can't tell which app the session is for
+                m[@"volKeys"] = @[d, rawD];
             }
         }
         for (NSString *d in order) {
@@ -1697,6 +1970,21 @@ static void msOpenApp(NSString *b) {
             if (rowpid > 0 && kill(rowpid, 0) != 0) continue; // dead process: the session is a zombie
             uint64_t rst = appState(d);
             if (!native && !web && ![m[@"playing"] boolValue] && rst != 2) continue; // idle non-media apps are noise
+            if (web) {
+                // WebKit keeps a page's audio session long after it stops (the tab moved on, the browser went to
+                // the background), which left a row behind. A web row that isn't playing stays a minute, or while
+                // web audio is Now Playing (a paused video can be resumed from it).
+                static NSMutableDictionary *webPlayedAt;
+                if (!webPlayedAt) webPlayedAt = [NSMutableDictionary dictionary];
+                NSString *wkey = m[@"host"] ?: d;
+                NSTimeInterval wnow = NSDate.date.timeIntervalSince1970;
+                if ([m[@"playing"] boolValue]) webPlayedAt[wkey] = @(wnow);
+                else {
+                    if (!webPlayedAt[wkey]) webPlayedAt[wkey] = @(wnow); // first seen idle: give it the minute
+                    BOOL nowPlayingWeb = rowpid > 0 && rowpid == npOwnerPID;
+                    if (!nowPlayingWeb && wnow - [webPlayedAt[wkey] doubleValue] > 60) continue;
+                }
+            }
             m[@"displayID"] = d;
             m[@"playing"] = m[@"playing"] ?: @0;
             m[@"native"] = @((native || [self isRealApp:d]) && !web);
@@ -1734,6 +2022,26 @@ static void msOpenApp(NSString *b) {
                 m[@"canPlay"] = @(nat && (st == 1 || st == 2 || [b hasPrefix:@"com.apple."]));
                 [rows addObject:m];
             }
+        }
+        // An app that says it's playing (MediaRemote, or its own published state) but has no audio session yet
+        // gets a row too, like Always Show: ATC's live feed opens its session only when a transmission
+        // arrives, and the mixer showed nothing for it until then. Its volume applies once the session appears.
+        for (NSDictionary *item in appList) {
+            NSString *b = item[@"bundleID"];
+            if (![b isKindOfClass:NSString.class] || !b.length || [b hasPrefix:@"__"] || msHidden(b)) continue;
+            if ([b isEqualToString:@"com.apple.WebKit.GPU"] || [b isEqualToString:kPlayerService]) continue;
+            BOOL present = NO;
+            for (NSDictionary *r in rows) if ([r[@"displayID"] isEqualToString:b] || [r[@"host"] isEqualToString:b]) { present = YES; break; }
+            if (present) continue;
+            uint64_t st = appState(b);
+            if (!(st == 1 || (st != 2 && [(id)NSClassFromString(@"MSMediaBridge") isPlaying:b]))) continue;
+            int pid = [item[@"pid"] intValue] ?: msRunningPID(b);
+            if (pid <= 0 || kill(pid, 0) != 0) continue;
+            BOOL nat = [self isRealApp:b];
+            NSMutableDictionary *m = [@{@"displayID": b, @"pid": @(pid), @"playing": @1,
+                                        @"volume": vols[b] ?: @1.0, @"native": @(nat), @"nosession": @1} mutableCopy];
+            m[@"canPlay"] = @(nat);
+            [rows addObject:m];
         }
         // The app's own published playback state (Mixer app helper, MPNowPlayingPlaybackState:
         // 1 playing, 2 paused) is authoritative; audiomxd's session-active flag is only a fallback,
@@ -1917,6 +2225,21 @@ static void msOpenApp(NSString *b) {
             if (app && [app respondsToSelector:@selector(pid)]) pid = ((int (*)(id, SEL))objc_msgSend)(app, @selector(pid));
         } @catch (NSException *e) { mslog(@"kill pid lookup exception %@", e.name); }
     }
+    if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
+        // web audio plays in WebKit's GPU process, which serves every page: closing it isn't closing an app.
+        // Close the browser app it plays for; without one known, stop the sound instead.
+        NSString *host = nil;
+        for (NSDictionary *row in self.rowsData) if ([row[@"displayID"] isEqualToString:d]) host = row[@"host"];
+        int hostPID = (host.length && ![host isEqualToString:@"com.apple.SafariViewService"] && [self isRealApp:host]) ? msRunningPID(host) : 0;
+        mslog(@"kill web audio: host %@ pid %d", host ?: @"unknown", hostPID);
+        if (hostPID <= 0) {
+            UIButton *stop = [UIButton new];
+            stop.accessibilityIdentifier = [@"stop-" stringByAppendingString:d];
+            [self stopStream:stop];
+            return;
+        }
+        pid = hostPID;
+    }
     if (pid <= 0) { mslog(@"kill %@: no pid", d); return; }
     extern int proc_pidpath(int, void *, uint32_t);
     char pbuf[4096] = {0};
@@ -1965,7 +2288,22 @@ static void msOpenApp(NSString *b) {
 
 - (void)rebuild {
     self.builtWidth = self.bounds.size.width;
-    for (UIView *v in [self.subviews copy]) if (v.tag != 999999) [v removeFromSuperview];
+    if (!self.rowsView) {
+        UIScrollView *sv = [[UIScrollView alloc] initWithFrame:self.bounds];
+        sv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        sv.backgroundColor = UIColor.clearColor;
+        sv.alwaysBounceVertical = NO;
+        sv.showsHorizontalScrollIndicator = NO;
+        sv.delaysContentTouches = NO; // sliders and buttons answer at once; a drag elsewhere scrolls
+        sv.tag = 999998;
+        self.rowsView = sv;
+    }
+    for (UIView *v in [self.subviews copy]) if (v.tag != 999999 && v != self.rowsView) [v removeFromSuperview];
+    [self.rowsContent removeFromSuperview];
+    self.rowsContent = [[UIView alloc] initWithFrame:self.bounds];
+    [self.rowsView addSubview:self.rowsContent];
+    if (self.rowsView.superview != self) [self addSubview:self.rowsView];
+    self.rowsView.frame = self.bounds;
     for (UIView *v in self.subviews) if (v.tag == 999999) [self sendSubviewToBack:v];
     CGFloat w = self.bounds.size.width;
     if (w < 100) return;
@@ -1976,7 +2314,8 @@ static void msOpenApp(NSString *b) {
         empty.textAlignment = NSTextAlignmentCenter;
         empty.font = [UIFont systemFontOfSize:14 weight:UIFontWeightMedium];
         empty.adjustsFontSizeToFitWidth = YES;
-        [self addSubview:empty];
+        [self.rowsContent addSubview:empty];
+        self.rowsView.contentSize = self.bounds.size;
         return;
     }
     CGFloat y = 10;
@@ -2078,7 +2417,7 @@ static void msOpenApp(NSString *b) {
 
 
         NSDictionary *meta = metaFor(presentationID);
-        if (!meta && webRow) meta = @{@"title": @"Web audio"};
+
         if (meta) {
             NSMutableString *sub = [NSMutableString string];
             if ([meta[@"title"] length]) [sub appendString:meta[@"title"]];
@@ -2144,11 +2483,12 @@ static void msOpenApp(NSString *b) {
             UIButton *btn = [[UIButton alloc] initWithFrame:CGRectMake(rv.bounds.size.width - 48, hasProg ? (rowH - 36) / 2 : 36, 36, 36)];
             btn.tag = slider.tag;
             UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold];
-            UIImage *img = [UIImage systemImageNamed:[row[@"playing"] boolValue] ? @"pause.fill" : @"play.fill" withConfiguration:cfg];
+            BOOL rowStop = [row[@"playing"] boolValue] && msPauseCommandFor(row[@"displayID"]) == 3; // live streams stop
+            UIImage *img = [UIImage systemImageNamed:rowStop ? @"stop.fill" : [row[@"playing"] boolValue] ? @"pause.fill" : @"play.fill" withConfiguration:cfg];
             [btn setImage:img forState:UIControlStateNormal];
             btn.tintColor = UIColor.whiteColor;
             [btn addTarget:self action:@selector(togglePlay:) forControlEvents:UIControlEventTouchUpInside];
-            btn.accessibilityLabel = [row[@"playing"] boolValue] ? @"Pause" : @"Play";
+            btn.accessibilityLabel = rowStop ? @"Stop" : [row[@"playing"] boolValue] ? @"Pause" : @"Play";
             btn.accessibilityIdentifier = [@"mixer-" stringByAppendingString:d];
             [content addSubview:btn];
         }
@@ -2189,10 +2529,12 @@ static void msOpenApp(NSString *b) {
         route.frame = CGRectMake(rv.bounds.size.width - 46, 4, 32, 32);
         route.accessibilityIdentifier = [@"route-" stringByAppendingString:d];
         [content addSubview:route];
-        [self addSubview:rv];
+        [self.rowsContent addSubview:rv];
         [wave setRunning:[row[@"playing"] boolValue]];
         y += rowH + 8;
     }
+    self.rowsContent.frame = CGRectMake(0, 0, w, y + 2);
+    self.rowsView.contentSize = self.rowsContent.frame.size;
     [self updateProgress];
 }
 
@@ -2305,7 +2647,7 @@ static NSString *msTimeText(double t) {
 }
 
 - (void)updateRowState {
-    for (UIView *rv in self.subviews) {
+    for (UIView *rv in self.rowsContent.subviews) {
         NSMutableArray *controls = [NSMutableArray array];
         for (UIView *c in rv.subviews) {
             if (c.tag >= 8801 && c.tag < 8900) [controls addObjectsFromArray:c.subviews];
@@ -2324,11 +2666,12 @@ static NSString *msTimeText(double t) {
                 NSDictionary *row = self.rowsData[c.tag - 1];
                 UIButton *btn = (UIButton *)c;
                 BOOL wantPause = [row[@"playing"] boolValue];
-                BOOL isPause = [btn.accessibilityLabel isEqualToString:@"Pause"];
-                if (wantPause != isPause) {
+                NSString *want = !wantPause ? @"Play" : msPauseCommandFor(row[@"displayID"]) == 3 ? @"Stop" : @"Pause";
+                if (![btn.accessibilityLabel isEqualToString:want]) {
                     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:20 weight:UIImageSymbolWeightSemibold];
-                    [btn setImage:[UIImage systemImageNamed:wantPause ? @"pause.fill" : @"play.fill" withConfiguration:cfg] forState:UIControlStateNormal];
-                    btn.accessibilityLabel = wantPause ? @"Pause" : @"Play";
+                    NSString *sym = [want isEqualToString:@"Stop"] ? @"stop.fill" : wantPause ? @"pause.fill" : @"play.fill";
+                    [btn setImage:[UIImage systemImageNamed:sym withConfiguration:cfg] forState:UIControlStateNormal];
+                    btn.accessibilityLabel = want;
                 }
             }
         }
@@ -2366,6 +2709,7 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
     mixerWriteVolumeRow(self.rowsData[idx], s.value);
 }
 - (void)sendUnaddressed:(NSString *)d {
+    msMarkPress();
     // No player path needed: with the override in force the target IS Now Playing, so a
     // bare command lands on it. Covers the zero-clients state after a respring.
     for (NSMutableDictionary *row in self.rowsData) {
@@ -2391,6 +2735,7 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
 }
 
 - (void)sendToggle:(NSString *)d path:(id)path {
+    msMarkPress();
     // mixer-initiated playback must not retrigger the solo prompt: the user is deliberately multitracking
     if (!soloSuppressUntil) soloSuppressUntil = [NSMutableDictionary dictionary];
     soloSuppressUntil[d] = @(NSDate.date.timeIntervalSince1970 + 10);
@@ -2407,15 +2752,17 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
     if (!pendingPlay) pendingPlay = [NSMutableDictionary dictionary];
     if (flipped) pendingPlay[d] = @{@"playing": flipped, @"at": @(NSDate.date.timeIntervalSince1970)};
     [self updateRowState];
+    // an explicit play, pause or stop: some apps handle no toggle (ATC: toggle listed, nothing answers it)
+    unsigned int cmd = flipped ? ([flipped boolValue] ? 0 : msPauseCommandFor(d)) : 2;
     if (pSendCommandToPlayer && pSendCommand) {
         // iOS 14 ignores the addressed send; this app is Now Playing (direct or just overridden)
-        Boolean pok = pSendCommand(2, nil);
+        Boolean pok = pSendCommand(cmd, nil);
         mslog(@"MIXER toggle %@ plain send ok %d", d, pok);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self refresh]; });
         return;
     }
     NSTimeInterval t0 = NSDate.date.timeIntervalSince1970;
-    Boolean ok = pSendCommandToPlayerWithResult(2, nil, path, 0, mrq, ^(id r) {
+    Boolean ok = pSendCommandToPlayerWithResult(cmd, nil, path, 0, mrq, ^(id r) {
         @try {
             id err = [r respondsToSelector:@selector(sendError)] ? [r sendError] : nil;
             id st = [r respondsToSelector:@selector(handlerReturnStatuses)] ? [r handlerReturnStatuses] : nil;
@@ -2424,7 +2771,7 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
         } @catch (NSException *e) {}
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self refresh]; });
     });
-    mslog(@"MIXER toggle %@ accepted %d path %@", d, ok, path);
+    mslog(@"MIXER toggle %@ cmd %u accepted %d path %@", d, cmd, ok, path);
 }
 
 - (void)togglePlay:(UIButton *)btn {
@@ -2447,13 +2794,26 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
             if (webOwns) {
                 mslog(@"MIXER web toggle (Now Playing pid %d)", np);
                 [self sendUnaddressed:d];
+            } else if (pSendCommandToPlayerWithResult && !pSendCommandToPlayer && webPid > 0 && !webClientByPID[@(webPid)]) {
+                // iOS 15+: a page MediaRemote doesn't know (it hasn't played since its app opened) can't be made
+                // Now Playing or sent a command, and pages need a tap to start anyway: open its app instead
+                [self openWebHost:host pid:webPid];
             } else [self webToggleOverride:d pid:webPid host:host];
         });
         return;
     }
     [self togglePlayNative:d];
 }
+- (void)openWebHost:(NSString *)host pid:(int)webPid {
+    NSString *app = host.length ? host : msWebHostByRBS(webPid);
+    if (!app.length || [app isEqualToString:@"com.apple.WebKit.GPU"]) { mslog(@"MIXER web play: app unknown, nothing to open"); return; }
+    if ([app isEqualToString:@"com.apple.SafariViewService"]) { mslog(@"MIXER web play: in-app browser, nothing to open"); return; }
+    mslog(@"MIXER web play: page can't take commands, opening %@", app);
+    if (pendingPlay) [pendingPlay removeObjectForKey:@"com.apple.WebKit.GPU"];
+    msOpenApp(app);
+}
 - (void)webToggleOverride:(NSString *)d pid:(int)webPid host:(NSString *)host {
+    msMarkPress();
     static BOOL inFlight;
     if (inFlight) { mslog(@"MIXER web toggle dropped: busy"); return; }
     {
@@ -2483,12 +2843,16 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
                     if (!pendingPlay) pendingPlay = [NSMutableDictionary dictionary];
                     pendingPlay[d] = @{@"playing": @1, @"at": @(NSDate.date.timeIntervalSince1970)};
                     [self refresh];
-                } else mslog(@"MIXER web toggle not sent: Now Playing never reached web audio");
+                } else {
+                    mslog(@"MIXER web toggle not sent: Now Playing never reached web audio");
+                    [self openWebHost:host pid:webPid];
+                }
             });
         });
     }
 }
 - (void)togglePlayNative:(NSString *)d {
+    msMarkPress();
     static BOOL inFlight;
     if (inFlight) { mslog(@"MIXER toggle %@ dropped: busy", d); return; }
     @try {
@@ -2609,6 +2973,9 @@ static NSString *msAppName(NSString *bundle) {
         NSDictionary *m = metaFor(infoID);
         if (m[@"title"]) p[@"title"] = m[@"title"];
         if (m[@"artist"]) p[@"artist"] = m[@"artist"];
+        if (m[@"skipBack"]) p[@"skipBack"] = m[@"skipBack"];
+        if (m[@"skipForward"]) p[@"skipForward"] = m[@"skipForward"];
+        if (m[@"canPause"]) p[@"canPause"] = m[@"canPause"];
         if (npArtByBundle[infoID]) p[@"artwork"] = npArtByBundle[infoID];
         BOOL playing = [self isPlaying:b];
         p[@"playing"] = @(playing);
@@ -2694,7 +3061,40 @@ static NSString *msAppName(NSString *bundle) {
 // Plays a closed (or idle) app that isn't Apple's: launch it in the background, then send the command to it by
 // bundle ID without iOS's launch option, which would start Apple Music in its place. Once the app lists with a
 // player, the normal path takes over. If it never answers, the app opens so play can be pressed there.
+// A command for a page's web audio (mixerctl, the add-on): make web audio Now Playing, then send it bare,
+// the way the mixer's web row does. NO when MediaRemote doesn't know the page (it hasn't played since its app opened).
++ (BOOL)sendWeb:(unsigned int)c pid:(int)webPid {
+    msMarkPress();
+    if (!pSendCommand) return NO;
+    if (webPid > 0 && !webClientByPID[@(webPid)] && !pSendCommandToPlayer) { mslog(@"web cmd %u: pid %d unknown to MediaRemote", c, webPid); return NO; }
+    if (!soloSuppressUntil) soloSuppressUntil = [NSMutableDictionary dictionary];
+    soloSuppressUntil[@"com.apple.WebKit.GPU"] = @(NSDate.date.timeIntervalSince1970 + 10);
+    msFreshNPPID(^(int np) {
+        if (np > 0 && (np == webPid || (webPid <= 0 && webClientByPID[@(np)]))) {
+            Boolean ok = pSendCommand(c, nil);
+            mslog(@"web cmd %u (Now Playing pid %d) ok %d", c, np, ok);
+            return;
+        }
+        applyOverride(@"com.apple.WebKit.GPU");
+        dispatch_async(mrq, ^{
+            BOOL ready = NO;
+            for (int i = 0; i < 15 && !ready && pGetNowPlayingApplicationPID; i++) {
+                if (i) usleep(100000);
+                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                __block int now = 0;
+                pGetNowPlayingApplicationPID(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^(int pid) { now = pid; dispatch_semaphore_signal(sem); });
+                if (dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC))) break;
+                ready = webPid > 0 ? now == webPid : webClientByPID[@(now)] != nil;
+            }
+            Boolean ok = ready ? pSendCommand(c, nil) : 0;
+            mslog(@"web cmd %u after override: %@ ok %d", c, ready ? @"Now Playing" : @"never Now Playing, not sent", ok);
+        });
+    });
+    return YES;
+}
+
 + (void)playClosedApp:(NSString *)b command:(unsigned int)c {
+    msMarkPress();
     static NSUInteger gen;
     NSUInteger mine = ++gen;
     BOOL running = msRunningPID(b) > 0;
@@ -2718,6 +3118,11 @@ static NSString *msAppName(NSString *bundle) {
             mslog(@"MODULE last-played %@ listed after %.1fs, sending cmd %u", b, age, c);
             sent = 3;
             [self send:c toApp:b];
+        } else if (msRunningPID(b) > 0 && ![mrClientBundles containsObject:b]) {
+            // not yet a MediaRemote client: a command by bundle ID now goes to iOS's default player
+            // (Apple Music started in its place, 01:51:44). Look at the client list again instead.
+            static NSTimeInterval lastRefresh;
+            if (NSDate.date.timeIntervalSince1970 - lastRefresh > 0.9) { lastRefresh = NSDate.date.timeIntervalSince1970; refreshAppList(); }
         } else if (msRunningPID(b) > 0 && ((sent == 0 && age >= 0.8) || (sent == 1 && age >= 2.5) || (sent == 2 && age >= 4.5))) {
             sent++;
             Boolean ok = pSendCommandToApp(c, NULL, NULL, (__bridge CFStringRef)b, 0, mrq, ^(id unused) {});
@@ -2738,11 +3143,25 @@ static NSString *msAppName(NSString *bundle) {
     step();
 }
 // cmd: 0 play, 1 pause, 2 toggle, 4 next track, 5 previous track
+// skip forward/back carry their interval (the page's, from the app's own command); others carry none
+static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
+    if (cmd != 17 && cmd != 18) return nil;
+    static CFStringRef *key;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ key = (CFStringRef *)dlsym(RTLD_DEFAULT, "kMRMediaRemoteOptionSkipInterval"); });
+    if (!key || !*key) return nil;
+    NSNumber *n = metaFor(b)[cmd == 17 ? @"skipForward" : @"skipBack"];
+    if (![n isKindOfClass:NSNumber.class]) n = nil;
+    return @{(__bridge NSString *)*key: n ?: @(cmd == 17 ? 30 : 15)};
+}
+
 + (void)send:(unsigned int)cmd toApp:(NSString *)b {
+    msMarkPress();
     if (!b.length) return;
     // the last-played page (nothing is playing): play goes to the app by bundle ID, launching it if closed
     BOOL listed = NO;
     for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) { listed = YES; break; }
+    if (!listed && cmd == 1) { mslog(@"MODULE pause for %@: no player page, nothing to pause", b); return; }
     if (!listed && [[self lastPlayed][@"bundleID"] isEqualToString:b] && pSendCommandToApp && ![b hasPrefix:@"com.apple."]) {
         // Another maker's app: iOS's launch-for-playback can't start most of them and plays Apple Music
         // instead (seen with Plexamp). Start the app in the background here and send play once it is up.
@@ -2774,7 +3193,7 @@ static NSString *msAppName(NSString *bundle) {
             if (np > 0 && webClientByPID[@(np)] && msWebAddressedSend(c, np)) {
                 // iOS 14 web audio: addressed to the page's player, never a bare command
             } else if (np != 0) {
-                Boolean ok = pSendCommand ? pSendCommand(cmd, nil) : 0;
+                Boolean ok = pSendCommand ? pSendCommand(cmd, msSkipOptions(cmd, b)) : 0;
                 mslog(@"MODULE cmd %u to Now Playing (%@, pid %d) ok %d", cmd, owner, np, ok);
             } else if (!msSendToBrowser(cmd <= 2 ? 0 : cmd, owner)) {
                 mslog(@"MODULE cmd %u not sent: nothing is Now Playing", cmd);
@@ -2787,6 +3206,7 @@ static NSString *msAppName(NSString *bundle) {
         BOOL now = [self isPlaying:b];
         long want = cmd == 0 ? 1 : cmd == 1 ? 2 : (now ? 2 : 1);
         cmd = want == 1 ? 0 : 1; // explicit play or pause: the app's real state may differ from MediaRemote's
+        if (cmd == 1 && msPauseCommandFor(b) == 3) { cmd = 3; mslog(@"MODULE %@ can't pause: stop instead", b); }
         if (!pressedState) pressedState = [NSMutableDictionary dictionary];
         pressedState[b] = @[@(want), @(NSDate.date.timeIntervalSince1970)];
         if (!soloSuppressUntil) soloSuppressUntil = [NSMutableDictionary dictionary];
@@ -2798,22 +3218,22 @@ static NSString *msAppName(NSString *bundle) {
         NSTimeInterval t0 = NSDate.date.timeIntervalSince1970;
         if (pSendCommandToPlayer && pSendCommand) {
             // iOS 14 ignores the addressed send; the override has just made this app Now Playing
-            Boolean ok = pSendCommand(cmd, nil);
+            Boolean ok = pSendCommand(cmd, msSkipOptions(cmd, b));
             mslog(@"MODULE cmd %u to %@: plain send ok %d", cmd, b, ok);
         } else if (path) {
-            pSendCommandToPlayerWithResult(cmd, nil, path, 0, mrq, ^(id r) {
+            pSendCommandToPlayerWithResult(cmd, msSkipOptions(cmd, b), path, 0, mrq, ^(id r) {
                 id err = [r respondsToSelector:@selector(sendError)] ? [r sendError] : nil;
                 mslog(@"MODULE cmd %u to %@: answer after %.2fs error %@", cmd, b, NSDate.date.timeIntervalSince1970 - t0, err);
             });
         } else if (pSendCommand) {
-            pSendCommand(cmd, nil);
+            pSendCommand(cmd, msSkipOptions(cmd, b));
             mslog(@"MODULE cmd %u to %@ unaddressed", cmd, b);
         }
     };
     if (isNP && pSendCommandToPlayer && pSendCommand) {
         // iOS 14's addressed send answers without error but the app ignores it; the plain command
         // goes to the Now Playing app, which this is.
-        Boolean ok = pSendCommand(cmd, nil);
+        Boolean ok = pSendCommand(cmd, msSkipOptions(cmd, b));
         mslog(@"MODULE cmd %u to %@ (Now Playing, plain send ok %d)", cmd, b, ok);
         return;
     }
@@ -2891,7 +3311,7 @@ static NSString *msResolveApp(NSString *q) {
     if (!q.length) return nil;
     NSMutableOrderedSet *known = [NSMutableOrderedSet orderedSet];
     for (NSDictionary *item in appList) if ([item[@"bundleID"] length] && ![item[@"bundleID"] isEqualToString:@"__stock"]) [known addObject:item[@"bundleID"]];
-    for (NSDictionary *sx in [NSArray arrayWithContentsOfFile:msSessionsPath()]) if ([sx[@"displayID"] isKindOfClass:NSString.class]) [known addObject:sx[@"displayID"]];
+    for (NSDictionary *sx in msLoadSessions()) if ([sx[@"displayID"] isKindOfClass:NSString.class]) [known addObject:sx[@"displayID"]];
     for (NSString *k in msVolumes()) [known addObject:k];
     NSString *last = [MSMediaBridge lastPlayed][@"bundleID"];
     if (last.length) [known addObject:last];
@@ -2916,8 +3336,28 @@ static NSString *msResolveApp(NSString *q) {
     } @catch (NSException *e) {}
     return nil;
 }
+// the WebKit GPU pid playing (or last playing) for an app, 0 if its sound isn't web audio
+static int msWebPIDForHost(NSString *host) {
+    if (!host.length || [host isEqualToString:@"com.apple.WebKit.GPU"]) return 0;
+    int found = 0;
+    for (NSDictionary *sx in msLoadSessions()) {
+        if (![sx[@"displayID"] isEqualToString:@"com.apple.WebKit.GPU"]) continue;
+        int pid = [sx[@"pid"] intValue];
+        NSString *h = webkitParentByPID[@(pid)] ?: sx[@"host"] ?: msWebHostByRBS(pid);
+        if (pid > 0 && [h isEqualToString:host] && (!found || [sx[@"playing"] boolValue])) found = pid;
+    }
+    return found;
+}
 static NSString *msNameOf(NSString *b) {
-    return [b isEqualToString:@"com.apple.WebKit.GPU"] ? @"Web Audio" : msAppName(b);
+    if (![b isEqualToString:@"com.apple.WebKit.GPU"]) return msAppName(b);
+    // web audio goes by its app (the browser or the app showing the page) when there is just one
+    NSMutableSet *hosts = [NSMutableSet set];
+    for (NSDictionary *s in msLoadSessions()) {
+        if (![s[@"displayID"] isEqualToString:b]) continue;
+        NSString *h = webkitParentByPID[@([s[@"pid"] intValue])] ?: s[@"host"] ?: msWebHostByRBS([s[@"pid"] intValue]);
+        if ([h isKindOfClass:NSString.class] && h.length) [hosts addObject:h];
+    }
+    return hosts.count == 1 ? msAppName(hosts.anyObject) : @"Web";
 }
 static NSString *msPercent(double v) { return [NSString stringWithFormat:@"%ld%%", lround(v * 100)]; }
 
@@ -3004,6 +3444,20 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
             if (!b.length) FAIL(@"Nothing Playing");
         }
         unsigned int c = [cmds[verb] unsignedIntValue];
+        // a browser (or app) whose sound is web audio: the command goes to its page, not the app
+        int webPid = msWebPIDForHost(b);
+        if (webPid > 0 || [b isEqualToString:@"com.apple.WebKit.GPU"]) {
+            BOOL webPlaying = NO;
+            for (NSDictionary *sx in msLoadSessions()) {
+                if (![sx[@"displayID"] isEqualToString:@"com.apple.WebKit.GPU"] || ![sx[@"playing"] boolValue]) continue;
+                if (webPid <= 0 || [sx[@"pid"] intValue] == webPid) webPlaying = YES;
+            }
+            if (c == 2) c = webPlaying ? 1 : 0;
+            if (c <= 1 && (c == 1) != webPlaying) OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), webPlaying ? @"Playing" : @"Paused"]));
+            if (![MSMediaBridge sendWeb:c pid:webPid]) FAIL(([NSString stringWithFormat:@"%@ can't be controlled until it plays", msNameOf(b)]));
+            NSArray *words = @[@"Playing", @"Paused", @"", @"", @"Next Track", @"Previous Track"];
+            OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), c < words.count ? words[c] : @"Sent"]));
+        }
         if (c == 2) c = [MSMediaBridge isPlaying:b] ? 1 : 0;
         BOOL listed = NO;
         for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) { listed = YES; break; }

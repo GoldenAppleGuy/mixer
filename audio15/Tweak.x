@@ -98,12 +98,13 @@ static NSDictionary *mixFilter(void) {
         if (filter && now - readAt < 1) return filter;
         readAt = now;
         NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:[logDir stringByAppendingPathComponent:@"mixfilter.plist"]];
-        id w = raw[@"Whitelist"], b = raw[@"Blacklist"], web = raw[@"WebAudio"], mix = raw[@"Mixing"];
+        id w = raw[@"Whitelist"], b = raw[@"Blacklist"], web = raw[@"WebAudio"], mix = raw[@"Mixing"], svc = raw[@"ServiceApps"];
         NSDictionary *next = @{
             @"Mixing": @(![mix respondsToSelector:@selector(boolValue)] || [mix boolValue]),
             @"Whitelist": [w isKindOfClass:NSArray.class] ? w : @[],
             @"Blacklist": [b isKindOfClass:NSArray.class] ? b : @[],
             @"WebAudio": @([web respondsToSelector:@selector(integerValue)] ? MAX(0, MIN(2, [web integerValue])) : 0),
+            @"ServiceApps": [svc isKindOfClass:NSDictionary.class] ? svc : @{},
         };
         if (![next isEqualToDictionary:filter])
             plog(@"FILTER loaded mixing=%@ W=%lu B=%lu web=%@", next[@"Mixing"], (unsigned long)[next[@"Whitelist"] count], (unsigned long)[next[@"Blacklist"] count], next[@"WebAudio"]);
@@ -127,7 +128,9 @@ static BOOL filterAllows(NSString *a, NSString *b) {
 
 static NSString *mixID(id s) {
     NSString *d = str(s, "displayID");
-    if (![d isEqualToString:@"com.apple.WebKit.GPU"]) return d;
+    // Apple's MediaPlayer service plays for apps with a MusicKit queue player (Apple Music Classical)
+    BOOL service = [d isEqualToString:@"com.apple.MediaPlayer.RemotePlayerService"];
+    if (![d isEqualToString:@"com.apple.WebKit.GPU"] && !service) return d;
     SEL hs = sel_registerName("hostProcessAttribution");
     @try {
         id list = [s respondsToSelector:hs] ? ((id (*)(id, SEL))objc_msgSend)(s, hs) : nil;
@@ -138,6 +141,11 @@ static NSString *mixID(id s) {
                     if (![h isEqualToString:@"com.apple.SafariViewService"]) return h;
                 }
     } @catch (NSException *e) {}
+    if (service) {
+        // no host from iOS: SpringBoard's map of service pid -> app, from MediaRemote
+        NSString *app = mixFilter()[@"ServiceApps"][[NSString stringWithFormat:@"%d", pidOf(s)]];
+        return [app isKindOfClass:NSString.class] && app.length ? app : d;
+    }
     return @"com.goldenappleguy.mixer.webaudio";
 }
 
@@ -253,7 +261,7 @@ static void writeSessionList(void) {
                 int style = ((int (*)(id, SEL))objc_msgSend)(s, st);
                 row[@"mixes"] = @(!(style == 1 || style == 4 || style == 8));
             }
-            if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
+            if ([d isEqualToString:@"com.apple.WebKit.GPU"] || [d isEqualToString:@"com.apple.MediaPlayer.RemotePlayerService"]) {
                 SEL hs = sel_registerName("hostProcessAttribution");
                 id list = [s respondsToSelector:hs] ? ((id (*)(id, SEL))objc_msgSend)(s, hs) : nil;
                 if ([list isKindOfClass:NSArray.class])

@@ -46,6 +46,15 @@
       "views": [
         {
           "class": "DepictionSubheaderView",
+          "title": "1.0.1",
+          "useBoldText": true
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "- Music page follows song changes made outside Mixer.\n- Apple Music Classical shows once, under its own name.\n- The volume mixer scrolls in landscape.\n- Works alongside Zefy Reborn 1.0.4.\n- Podcast apps show their back and forward skip buttons.\n- New Solo cooldown setting, also in the RemoteCompanion add-on.\n- The Solo button appears sooner for apps such as Apollo.\n- Live streams that can't pause get a stop button.\n- An app that reports playing is listed in the mixer before its audio starts.\n- Web audio is listed under its app and can be played, paused and closed from the mixer.\n- Idle web audio leaves the mixer after a minute.\n- Playing a closed app no longer starts Apple Music."
+        },
+        {
+          "class": "DepictionSubheaderView",
           "title": "1.0.0",
           "useBoldText": true
         },

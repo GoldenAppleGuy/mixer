@@ -140,7 +140,7 @@ static NSDictionary *mixFilter(void) {
         if (filter && now - readAt < 1) return filter;
         readAt = now;
         NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:@(MIXFILTER)];
-        id w = raw[@"Whitelist"], b = raw[@"Blacklist"], web = raw[@"WebAudio"], paths = raw[@"AppPaths"], mix = raw[@"Mixing"];
+        id w = raw[@"Whitelist"], b = raw[@"Blacklist"], web = raw[@"WebAudio"], paths = raw[@"AppPaths"], mix = raw[@"Mixing"], svc = raw[@"ServiceApps"];
         NSInteger webAudio = [web respondsToSelector:@selector(integerValue)] ? MAX(0, MIN(2, [web integerValue])) : 0;
         NSDictionary *next = @{
             @"Whitelist": [w isKindOfClass:[NSArray class]] ? w : @[],
@@ -148,6 +148,7 @@ static NSDictionary *mixFilter(void) {
             @"WebAudio": @(webAudio),
             @"AppPaths": [paths isKindOfClass:[NSDictionary class]] ? paths : @{},
             @"Mixing": @(![mix respondsToSelector:@selector(boolValue)] || [mix boolValue]),
+            @"ServiceApps": [svc isKindOfClass:[NSDictionary class]] ? svc : @{},
         };
         if (![next isEqualToDictionary:filter]) {
             blog(@"FILTER loaded W=%lu B=%lu", (unsigned long)[next[@"Whitelist"] count], (unsigned long)[next[@"Blacklist"] count]);
@@ -221,9 +222,36 @@ static NSString *hostBundleOf(id s) {
     return resolved;
 }
 
+// Apple's MediaPlayer service plays for apps that use a MusicKit queue player (Apple Music Classical): its sessions
+// carry the service's ID. The app they play for comes from the host attribution when iOS fills it in (17.0 leaves
+// it empty), otherwise from SpringBoard, which knows it from MediaRemote (ServiceApps: service pid -> app).
+static BOOL isServiceDisplay(NSString *d) { return [d isEqualToString:@"com.apple.MediaPlayer.RemotePlayerService"]; }
+
+// pid of the first app a session is attributed to, 0 if none
+static int hostPIDOf(id s) {
+    @try {
+        NSArray *list = [s hostProcessAttribution];
+        if (![list isKindOfClass:NSArray.class]) return 0;
+        for (id x in list) {
+            id token = [x isKindOfClass:NSDictionary.class] ? x[@"AuditToken"] : x;
+            if (![token isKindOfClass:NSData.class] || [token length] != 32) continue;
+            uint32_t v[8];
+            [token getBytes:v length:32];
+            if ((int)v[5] > 0) return (int)v[5];
+        }
+    } @catch (...) {
+    }
+    return 0;
+}
+
 static NSString *effectiveID(id s) {
     NSString *display = [s displayID];
     @try {
+        if (isServiceDisplay(display)) {
+            NSString *host = hostBundleOf(s);
+            if (!host.length) host = mixFilter()[@"ServiceApps"][[NSString stringWithFormat:@"%d", sessionRealPID(s)]];
+            return [host isKindOfClass:NSString.class] && host.length ? host : display;
+        }
         if (![display isEqualToString:@"com.apple.WebKit.GPU"]) return display;
         NSString *host = hostBundleOf(s);
         if (!host.length || [host isEqualToString:@"com.apple.SafariViewService"]) return @"com.goldenappleguy.mixer.webaudio";
@@ -285,7 +313,7 @@ static void trackSession(id s) {
     @try {
         mixDecisionsChanged();
         if (isMedia(s)) {
-            if ([[s displayID] isEqualToString:@"com.apple.WebKit.GPU"]) hostBundleOf(s);
+            if ([[s displayID] isEqualToString:@"com.apple.WebKit.GPU"] || isServiceDisplay([s displayID])) hostBundleOf(s);
             @synchronized(mixableLock()) {
                 [autoSessions() addObject:s];
             }
@@ -450,6 +478,7 @@ static void mixKick(void) {
         }
         %orig;
         trackSession(self);
+        mixKick();
     } @catch (...) {
     }
 }
@@ -473,6 +502,10 @@ static void mixKick(void) {
         use = allowed;
     }
     %orig(use);
+    // a session can change category while it keeps playing (Apollo: a muted AmbientSound preview becomes
+    // MediaPlayback when unmuted) without its playing flag changing; Now Playing eligibility changes with it,
+    // so publish the session list now instead of at the 15 s fallback (the solo button came that late)
+    mixKick();
 }
 - (void)setIsPlaying:(BOOL)p {
     @try {
@@ -588,7 +621,8 @@ static void mixCycle(void) {
                 NSString *d = [s displayID];
                 if (!d) continue;
                 // Mixer stores browser audio under the browser (Always Show uses the app's ID)
-                NSNumber *v = [d isEqualToString:@"com.apple.WebKit.GPU"] ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
+                BOOL hosted = [d isEqualToString:@"com.apple.WebKit.GPU"] || isServiceDisplay(d);
+                NSNumber *v = hosted ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
                 float target = v ? v.floatValue : 1.0f;
                 if (!off) mixApplySession(s, target);
                 BOOL ducked;
@@ -607,6 +641,14 @@ static void mixCycle(void) {
                 if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
                     NSString *host = hostBundleOf(s);
                     if (host.length) row[@"host"] = host;
+                }
+                if (isServiceDisplay(d)) {
+                    // SpringBoard shows it as the app it plays for: by bundle when the filter knows the app's
+                    // path, otherwise by the app's pid
+                    NSString *host = hostBundleOf(s);
+                    if (host.length) row[@"host"] = host;
+                    int hp = hostPIDOf(s);
+                    if (hp > 0) row[@"hostPID"] = @(hp);
                 }
                 [out addObject:row];
             } @catch (...) {

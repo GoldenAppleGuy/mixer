@@ -17,6 +17,26 @@
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic, copy) NSString *text;
 @end
+// Control Center's size as it is shown now: in landscape (over a turned app) the expanded module gets the
+// short side, and its rows scroll
+static CGSize MSControlCenterSize(UIViewController *vc) {
+    UIWindow *w = vc.viewIfLoaded.window;
+    CGSize s = w ? w.bounds.size : UIScreen.mainScreen.bounds.size;
+    UIInterfaceOrientation o = w.windowScene ? w.windowScene.interfaceOrientation : UIInterfaceOrientationUnknown;
+    if (UIInterfaceOrientationIsLandscape(o) && s.width < s.height) s = CGSizeMake(s.height, s.width);
+    return s;
+}
+static CGFloat MSExpandedHeight(UIViewController *vc) {
+    CGSize s = MSControlCenterSize(vc);
+    if (s.width > s.height) return MAX(120.0, s.height - 48.0);
+    return MIN(560.0, s.height - 280.0);
+}
+static CGFloat MSExpandedWidth(UIViewController *vc) {
+    CGSize s = MSControlCenterSize(vc);
+    if (s.width > s.height) return MIN(s.width - 32.0, 520.0);
+    return s.width - 32.0;
+}
+
 @implementation MSMarquee {
     NSString *_shownText;
     CGFloat _shownWidth;
@@ -72,12 +92,17 @@
 @property (nonatomic, strong) UIView *fill;
 @property (nonatomic) double fraction;
 @property (nonatomic) BOOL playing;
+@property (nonatomic) BOOL stopOnly; // live streams: a stop button in place of pause
 @property (nonatomic) NSUInteger artHash;
+@property (nonatomic, readonly) NSInteger skipBack, skipForward;
+- (void)setSkipBack:(NSInteger)back forward:(NSInteger)fwd;
 @property (nonatomic, strong) UIView *output;      // per page, so they slide with it
 @property (nonatomic, strong) UIButton *mixerButton;
 @end
 
-@implementation MSPlayerPage
+@implementation MSPlayerPage {
+    BOOL _shownStop;
+}
 static UIButton *msButton(NSString *symbol, CGFloat size) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:size weight:UIImageSymbolWeightSemibold];
@@ -148,11 +173,27 @@ static UIButton *msButton(NSString *symbol, CGFloat size) {
     _fraction = fraction;
     [self layoutFill];
 }
+// podcast-style apps skip by seconds in place of previous / next; 0 means a plain track button
+- (void)setSkipBack:(NSInteger)back forward:(NSInteger)fwd {
+    if (back == _skipBack && fwd == _skipForward && [_prev imageForState:UIControlStateNormal]) return;
+    _skipBack = back; _skipForward = fwd;
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
+    UIImage *(^sym)(NSString *, NSInteger, NSString *) = ^UIImage *(NSString *base, NSInteger n, NSString *plain) {
+        UIImage *i = n > 0 ? [UIImage systemImageNamed:[NSString stringWithFormat:@"%@.%ld", base, (long)n] withConfiguration:c] : nil;
+        if (!i && n > 0) i = [UIImage systemImageNamed:base withConfiguration:c];
+        return i ?: [UIImage systemImageNamed:plain withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]];
+    };
+    [_prev setImage:sym(@"gobackward", back, @"backward.fill") forState:UIControlStateNormal];
+    [_next setImage:sym(@"goforward", fwd, @"forward.fill") forState:UIControlStateNormal];
+    _prev.accessibilityLabel = back > 0 ? [NSString stringWithFormat:@"Back %ld Seconds", (long)back] : @"Previous";
+    _next.accessibilityLabel = fwd > 0 ? [NSString stringWithFormat:@"Forward %ld Seconds", (long)fwd] : @"Next";
+}
 - (void)setPlaying:(BOOL)playing {
-    if (_playing == playing && [_play imageForState:UIControlStateNormal]) return;
+    if (_playing == playing && _shownStop == (_stopOnly && playing) && [_play imageForState:UIControlStateNormal]) return;
     _playing = playing;
+    _shownStop = _stopOnly && playing;
     UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:24 weight:UIImageSymbolWeightSemibold];
-    [_play setImage:[UIImage systemImageNamed:playing ? @"pause.fill" : @"play.fill" withConfiguration:c] forState:UIControlStateNormal];
+    [_play setImage:[UIImage systemImageNamed:_shownStop ? @"stop.fill" : playing ? @"pause.fill" : @"play.fill" withConfiguration:c] forState:UIControlStateNormal];
 }
 @end
 
@@ -297,7 +338,9 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
         p.app.text = d[@"name"];
         p.title.text = [d[@"title"] length] ? d[@"title"] : d[@"name"];
         p.artist.text = d[@"artist"] ?: @"";
+        p.stopOnly = d[@"canPause"] && ![d[@"canPause"] boolValue];
         p.playing = [d[@"playing"] boolValue];
+        [p setSkipBack:[d[@"skipBack"] integerValue] forward:[d[@"skipForward"] integerValue]];
         double du = [d[@"duration"] doubleValue];
         p.fraction = du > 0 ? [d[@"elapsed"] doubleValue] / du : -1;
         NSData *art = d[@"artwork"];
@@ -355,14 +398,14 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
     if (cmd <= 2) p.playing = !p.playing; // the bridge records the pressed state; show it now
 }
 - (void)playTapped:(UIButton *)b { MSPlayerPage *p = [self pageFor:b]; [self send:(p.playing ? 1 : 0) from:b]; }
-- (void)prevTapped:(UIButton *)b { [self send:5 from:b]; }
+- (void)prevTapped:(UIButton *)b { [self send:([self pageFor:b].skipBack > 0 ? 18 : 5) from:b]; }
 - (void)artTapped:(UITapGestureRecognizer *)gr {
     MSPlayerPage *p = [self pageFor:gr.view];
     Class br = bridge();
     SEL open = NSSelectorFromString(@"openApp:");
     if (p.bundleID && [br respondsToSelector:open]) ((void (*)(id, SEL, NSString *))objc_msgSend)(br, open, p.bundleID);
 }
-- (void)nextTapped:(UIButton *)b { [self send:4 from:b]; }
+- (void)nextTapped:(UIButton *)b { [self send:([self pageFor:b].skipForward > 0 ? 17 : 4) from:b]; }
 
 - (void)start {
     if (_timer) return; // window attach, viewWillAppear and controlCenterWillPresent can all arrive for one opening
@@ -445,8 +488,8 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
     if ([ctx respondsToSelector:@selector(requestExpandModule)]) [ctx performSelector:@selector(requestExpandModule)];
 }
 // Long press: Control Center expands the module and it shows Mixer's mixer (MSMixerView, from the tweak).
-- (CGFloat)preferredExpandedContentHeight { return MIN(560.0, UIScreen.mainScreen.bounds.size.height - 280.0); }
-- (CGFloat)preferredExpandedContentWidth { return UIScreen.mainScreen.bounds.size.width - 32.0; }
+- (CGFloat)preferredExpandedContentHeight { return MSExpandedHeight(self); }
+- (CGFloat)preferredExpandedContentWidth { return MSExpandedWidth(self); }
 - (BOOL)providesOwnPlatter { return NO; }
 - (BOOL)shouldBeginTransitionToExpandedContentModule { return NSClassFromString(@"MSMixerView") != nil; }
 - (void)willTransitionToExpandedContentMode:(BOOL)expanded {

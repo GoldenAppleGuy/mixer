@@ -256,7 +256,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>When a new sound starts while another plays, a button offers to pause the others. Auto-Solo pauses them on its own once the ring fills; with Tap to Mix, a tap keeps everything playing. Auto-Solo Apps pause the others right away, even with the button off. Long press the button to add an app to that list, or swipe it away.</string>
+			<string>When a new sound starts while another plays, a button offers to pause the others. Auto-Solo pauses them on its own once the ring fills; with Tap to Mix, a tap keeps everything playing. Cooldown keeps it away from an app that played that recently, such as one paused and played again. Auto-Solo Apps pause the others right away, even with the button off. Long press the button to add an app to that list, or swipe it away.</string>
 			<key>label</key>
 			<string>Solo</string>
 		</dict>
@@ -391,6 +391,34 @@
 			<integer>1</integer>
 			<key>segmentCount</key>
 			<integer>14</integer>
+			<key>showValue</key>
+			<true/>
+			<key>valueSuffix</key>
+			<string>s</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>cellClass</key>
+			<string>MSIntegerSliderCell</string>
+			<key>default</key>
+			<integer>5</integer>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>inlineLabel</key>
+			<string>Cooldown</string>
+			<key>isSegmented</key>
+			<true/>
+			<key>key</key>
+			<string>SoloCooldown</string>
+			<key>max</key>
+			<integer>60</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>segmentCount</key>
+			<integer>60</integer>
 			<key>showValue</key>
 			<true/>
 			<key>valueSuffix</key>

@@ -9,6 +9,7 @@
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVKit/AVKit.h>
 #import <notify.h>
+#import <objc/message.h>
 
 static NSHashTable *pips;
 static NSNumber *lastRate;
@@ -68,25 +69,76 @@ static void refreshPiPs(void) {
 }
 %end
 
+// What the app's own remote commands allow, for Mixer's player: skip intervals (podcast apps show
+// back 15 / forward 30 in place of previous / next) and whether it can be paused at all (live radio).
+static BOOL commandLive(MPRemoteCommand *c) {
+    if (!c.enabled) return NO;
+    // a command nobody handles is enabled by default; count it only when the app added a target
+    SEL has = NSSelectorFromString(@"hasTargets");
+    if ([c respondsToSelector:has]) return ((BOOL (*)(id, SEL))objc_msgSend)(c, has);
+    return YES;
+}
+static NSDictionary *commandInfo(void) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    @try {
+        MPRemoteCommandCenter *cc = [MPRemoteCommandCenter sharedCommandCenter];
+        {
+            SEL has = NSSelectorFromString(@"hasTargets");
+            NSMutableString *diag = [NSMutableString string];
+            NSDictionary *all = @{@"play": cc.playCommand, @"pause": cc.pauseCommand, @"toggle": cc.togglePlayPauseCommand,
+                                  @"stop": cc.stopCommand, @"next": cc.nextTrackCommand, @"prev": cc.previousTrackCommand,
+                                  @"skipF": cc.skipForwardCommand, @"skipB": cc.skipBackwardCommand};
+            for (NSString *k in all) {
+                MPRemoteCommand *c = all[k];
+                [diag appendFormat:@"%@=%d/%d ", k, c.enabled, [c respondsToSelector:has] ? ((BOOL (*)(id, SEL))objc_msgSend)(c, has) : -1];
+            }
+            static NSString *lastDiag;
+            if (![diag isEqualToString:lastDiag]) { lastDiag = [diag copy]; hlog(@"remote commands (enabled/targets): %@", diag); }
+        }
+        BOOL nextLive = NO; // the stock player shows skip buttons whenever the app offers them, even with next track on
+        if (!nextLive && commandLive(cc.skipBackwardCommand)) d[@"skipBack"] = cc.skipBackwardCommand.preferredIntervals.firstObject ?: @15;
+        if (!nextLive && commandLive(cc.skipForwardCommand)) d[@"skipForward"] = cc.skipForwardCommand.preferredIntervals.firstObject ?: @30;
+        BOOL pause = commandLive(cc.pauseCommand) || commandLive(cc.togglePlayPauseCommand);
+        BOOL stop = commandLive(cc.stopCommand);
+        d[@"canPause"] = @(pause);
+        if (!pause && stop) d[@"canStop"] = @YES;
+    } @catch (...) {}
+    return d;
+}
+
 %hook MPNowPlayingInfoCenter
 - (void)setNowPlayingInfo:(NSDictionary *)info {
     %orig;
     @try {
         if (republishing || self != [MPNowPlayingInfoCenter defaultCenter]) return;
+        // a jump in elapsed time (a seek or skip) is logged, for checking skip commands
+        static double prevElapsed = -1; static CFAbsoluteTime prevAt;
+        NSNumber *el = info[MPNowPlayingInfoPropertyElapsedPlaybackTime];
+        if (el) {
+            CFAbsoluteTime t = CFAbsoluteTimeGetCurrent();
+            double predicted = prevElapsed + (lastRate.doubleValue > 0 ? (t - prevAt) * lastRate.doubleValue : 0);
+            if (prevElapsed >= 0 && fabs(el.doubleValue - predicted) > 5) hlog(@"elapsed jumped %.0f -> %.0f", predicted, el.doubleValue);
+            prevElapsed = el.doubleValue; prevAt = t;
+        }
         lastSetAt = CFAbsoluteTimeGetCurrent();
         NSNumber *rate = info[MPNowPlayingInfoPropertyPlaybackRate];
         if (lastRate && rate && ![rate isEqualToNumber:lastRate]) refreshPiPs();
         publishState(rate);
+        // clearing the info (ATC's stop) means nothing plays now: without this the last "playing" stayed
+        if (!info.count) publishState(@0);
         NSString *title = info[MPMediaItemPropertyTitle];
         NSString *artist = info[MPMediaItemPropertyArtist];
         static NSString *lastMeta;
-        NSString *meta = [NSString stringWithFormat:@"%@|%@", title, artist];
+        NSDictionary *cmds = commandInfo();
+        NSString *meta = [NSString stringWithFormat:@"%@|%@|%@", title, artist, cmds];
         if ((title.length || artist.length) && ![meta isEqualToString:lastMeta]) {
             lastMeta = [meta copy];
             NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-            NSDictionary *m = @{@"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
+            NSMutableDictionary *m = [@{@"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
                                 @"title": title ?: @"", @"artist": artist ?: @"",
-                                @"updated": @(NSDate.date.timeIntervalSince1970)};
+                                @"updated": @(NSDate.date.timeIntervalSince1970)} mutableCopy];
+            [m addEntriesFromDictionary:cmds];
+            hlog(@"commands %@", cmds);
             NSString *path = [docs stringByAppendingPathComponent:@"mixer-meta.plist"];
             // off the caller's thread (often the app's main thread); serial, so the newest title lands last
             static dispatch_queue_t writeq;

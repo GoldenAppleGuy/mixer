@@ -13,6 +13,26 @@
 @interface MSMixerModuleViewController : CCUIMenuModuleViewController
 @end
 
+// Control Center's size as it is shown now: in landscape (over a turned app) the expanded module gets the
+// short side, and its rows scroll
+static CGSize MSControlCenterSize(UIViewController *vc) {
+    UIWindow *w = vc.viewIfLoaded.window;
+    CGSize s = w ? w.bounds.size : UIScreen.mainScreen.bounds.size;
+    UIInterfaceOrientation o = w.windowScene ? w.windowScene.interfaceOrientation : UIInterfaceOrientationUnknown;
+    if (UIInterfaceOrientationIsLandscape(o) && s.width < s.height) s = CGSizeMake(s.height, s.width);
+    return s;
+}
+static CGFloat MSExpandedHeight(UIViewController *vc) {
+    CGSize s = MSControlCenterSize(vc);
+    if (s.width > s.height) return MAX(120.0, s.height - 48.0);
+    return MIN(560.0, s.height - 280.0);
+}
+static CGFloat MSExpandedWidth(UIViewController *vc) {
+    CGSize s = MSControlCenterSize(vc);
+    if (s.width > s.height) return MIN(s.width - 32.0, 520.0);
+    return s.width - 32.0;
+}
+
 @implementation MSMixerModuleViewController {
     UIView *_mixer;
     BOOL _expanded;
@@ -27,11 +47,11 @@
 }
 
 - (CGFloat)preferredExpandedContentHeight {
-    return MIN(560.0, UIScreen.mainScreen.bounds.size.height - 280.0);
+    return MSExpandedHeight(self);
 }
 
 - (CGFloat)preferredExpandedContentWidth {
-    return UIScreen.mainScreen.bounds.size.width - 32.0;
+    return MSExpandedWidth(self);
 }
 
 - (BOOL)providesOwnPlatter {
