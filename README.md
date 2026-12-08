@@ -131,6 +131,13 @@ Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo
 
 Stored in the `com.goldenappleguy.mixer` domain.
 
+## Credits
+
+- [CCSupport](https://github.com/opa334/CCSupport) and [AltList](https://github.com/opa334/AltList) by opa334.
+- [PreferenceLoader](https://github.com/DHowett/preferenceloader).
+- [RemoteCompanion](https://github.com/saihgupr/remotecompanion) by saihgupr, which runs the add-on.
+- [Theos](https://theos.dev) and [roothide's Theos](https://github.com/roothide/theos).
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
