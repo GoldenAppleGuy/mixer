@@ -177,6 +177,11 @@ static dispatch_queue_t listq;
 static NSData *lastListData;
 static BOOL listPending;
 
+#define blog plog
+#define MIXDIR "/var/mobile/Library/Caches/com.apple.mediaserverd/"
+#import "../audio/Boost.h"
+#define switchOnDebug (access(MIXDIR "boost.debug", F_OK) == 0)
+
 // ---- Per-app volume ----
 // (session, command, interruptor name, status, quiet volume, volume change duration, reason[, interruptor
 // bundle ID: iOS 16 and later]). Unused ones are NULL; the iOS 16 one is passed as NULL too, which iOS 15 ignores.
@@ -206,7 +211,7 @@ static void applyVolume(id s, float target, BOOL playing, BOOL force) {
     if (!postCmd || !duckedLevel) return;
     NSNumber *had = [duckedLevel objectForKey:s];
     BOOL wasPlaying = [[duckedPlaying objectForKey:s] boolValue];
-    if (target < 0.995f) {
+    if (fabsf(target - 1.0f) >= 0.005f) { // below 100% quieter, above it boosted
         if (target < 0) target = 0;
         if (had && fabsf(had.floatValue - target) < 0.005f && !force && !(playing && !wasPlaying)) return;
         float fade = had ? 0.1f : 0.15f;
@@ -242,6 +247,8 @@ static void writeSessionList(void) {
     NSArray *all;
     @synchronized(trackLock) { all = trackedSessions.allObjects; }
     NSMutableArray *out = [NSMutableArray array];
+    MXBoostSettings bs = mxBoostSettings([logDir stringByAppendingPathComponent:@"boost.plist"]);
+    BOOL anyBoost = NO;
     BOOL volOn = postCmd && access([logDir stringByAppendingPathComponent:@"vol.off"].UTF8String, F_OK) != 0;
     BOOL reapply = !lastReapply || -lastReapply.timeIntervalSinceNow > 10; // the app or iOS may have unducked it
     if (reapply) lastReapply = NSDate.date;
@@ -268,12 +275,17 @@ static void writeSessionList(void) {
                     for (id x in list) if ([x isKindOfClass:NSDictionary.class] && [x[@"BundleID"] isKindOfClass:NSString.class]) { row[@"host"] = x[@"BundleID"]; break; }
             }
             NSNumber *v = (row[@"host"] ? volumes[row[@"host"]] : nil) ?: volumes[d];
-            float target = volOn && [v isKindOfClass:NSNumber.class] ? v.floatValue : 1.0f;
+            float app = volOn && [v isKindOfClass:NSNumber.class] ? fminf(fmaxf(v.floatValue, 0.0f), 4.0f) : 1.0f;
+            // master boost only for real apps (SpringBoard's list), as on iOS 17
+            float target = volOn && ([bs.apps containsObject:d] || (row[@"host"] && [bs.apps containsObject:row[@"host"]])) ? fminf(app * bs.master, 4.0f) : app;
+            if (!mxbInstalled) target = fminf(target, 1.0f); // nothing could limit it
+            if (target > 1.001f) anyBoost = YES;
             @try { applyVolume(s, target, playing, reapply && playing); } @catch (NSException *e) { plog(@"VOL exception %@", e.name); }
-            if ([duckedLevel objectForKey:s]) row[@"volume"] = @(target);
+            row[@"volume"] = @(app); // the app's own level, not the product with master boost
             [out addObject:row];
         } @catch (NSException *e) {}
     }
+    mxBoostSetState(anyBoost && bs.limit, switchOnDebug, bs.limit, bs.releaseMs, bs.ceilingDB);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     if (!data || [data isEqualToData:lastListData]) return;
     lastListData = data;
@@ -347,6 +359,7 @@ static void trackAndKick(id s, BOOL keep) {
         free((void *)im.starts);
         if (!fn) { plog(@"CMSUtility_ShouldInterrupt not found: not hooking"); return; }
         MSHookFunction(mxSign(fn), (void *)mx_should, (void **)&orig_should);
+        mxBoostInstall();
         if (c && access([logDir stringByAppendingPathComponent:@"list.off"].UTF8String, F_OK) != 0) {
             trackedSessions = [NSHashTable weakObjectsHashTable];
             trackLock = [NSObject new];

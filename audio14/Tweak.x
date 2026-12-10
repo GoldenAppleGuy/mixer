@@ -41,6 +41,10 @@ static void plog(NSString *fmt, ...) {
 
 static BOOL switchOn(NSString *name) { return access([logDir stringByAppendingPathComponent:name].UTF8String, F_OK) == 0; }
 
+#define blog plog
+#define MIXDIR "/var/mobile/Library/Caches/com.apple.mediaserverd/"
+#import "../audio/Boost.h"
+
 // ---- MediaExperience internals ----
 typedef CFTypeRef (*GetObjFn)(void *s);
 typedef int (*GetIntFn)(void *s);
@@ -182,7 +186,7 @@ static void applyVolume(void *s, NSValue *key, float target, BOOL playing, BOOL 
     NSNumber *had = duckedLevel[key];
     BOOL wasPlaying = duckedPlaying[key].boolValue;
     CFStringRef client = (__bridge CFStringRef)sClientName(s);
-    if (target < 0.995f) {
+    if (fabsf(target - 1.0f) >= 0.005f) { // below 100% quieter, above it boosted
         if (target < 0) target = 0;
         BOOL changed = !had || fabsf(had.floatValue - target) >= 0.005f || (playing && !wasPlaying);
         if (!changed && !force) return;
@@ -209,6 +213,8 @@ static void writeSessionList(void) {
     BOOL reapply = !lastReapply || -lastReapply.timeIntervalSinceNow > 10; // the app or iOS may have unducked it
     if (reapply) lastReapply = NSDate.date;
     NSMutableArray *out = [NSMutableArray array];
+    MXBoostSettings bs = mxBoostSettings([logDir stringByAppendingPathComponent:@"boost.plist"]);
+    BOOL anyBoost = NO;
     for (NSValue *key in [tracked copy]) {
         void *s = key.pointerValue;
         int pid = sPID(s);
@@ -228,12 +234,17 @@ static void writeSessionList(void) {
                                           @"playing": @(playing ? 1 : 0), @"category": sCategory(s),
                                           @"volume": @1.0, @"mixes": @(getMixes(s) != 0)} mutableCopy];
             NSNumber *v = volumes[d];
-            float target = volOn && [v isKindOfClass:NSNumber.class] ? v.floatValue : 1.0f;
+            float app = volOn && [v isKindOfClass:NSNumber.class] ? fminf(fmaxf(v.floatValue, 0.0f), 4.0f) : 1.0f;
+            // master boost only for real apps (SpringBoard's list), as on iOS 17
+            float target = volOn && ([bs.apps containsObject:d]) ? fminf(app * bs.master, 4.0f) : app;
+            if (!mxbInstalled) target = fminf(target, 1.0f); // nothing could limit it
+            if (target > 1.001f) anyBoost = YES;
             @try { applyVolume(s, key, target, playing, reapply && playing); } @catch (NSException *e) { plog(@"VOL exception %@", e.name); }
-            if (duckedLevel[key]) row[@"volume"] = @(target);
+            row[@"volume"] = @(app); // the app's own level, not the product with master boost
             [out addObject:row];
         } @catch (NSException *e) {}
     }
+    mxBoostSetState(anyBoost && bs.limit, switchOn(@"boost.debug"), bs.limit, bs.releaseMs, bs.ceilingDB);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     if (!data || [data isEqualToData:lastListData]) return;
     lastListData = data;
@@ -297,6 +308,7 @@ static long mx_setPlaying(void *s, int playing) {
             plog(@"hooked CMSUtility_ShouldInterrupt (mixing %@)", switchOn(@"mix.off") ? @"off: log only" : @"on");
         }
 
+        mxBoostInstall();
         if (switchOn(@"list.off")) { plog(@"session list off (list.off)"); return; }
         if (!setPlaying) { plog(@"cmsSetIsPlaying not found: no session list"); return; }
         listq = dispatch_queue_create("mixer.audio.list", DISPATCH_QUEUE_SERIAL);

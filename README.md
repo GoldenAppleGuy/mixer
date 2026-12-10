@@ -38,7 +38,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **Limiter**: boosted sound is held under a ceiling, so it gets louder without distorting. It can be turned off (boosted sound can then distort).
 - **Limiter Release**: Gentle (200 ms) recovers slowly and sounds smoother, Normal (80 ms) is the default, Punchy (30 ms) is louder but can pump.
 - **Limiter Ceiling**: -1 dB by default; -3 dB or -0.3 dB leave more or less headroom (more headroom suits Bluetooth headphones).
-- **iOS 17 and later**: on earlier systems the volume mixer stays at 100%.
+- **iOS 14, 15 and 17 or later**: on iOS 16 the volume mixer stays at 100%.
 
 ### Solo button
 
@@ -78,7 +78,7 @@ mixerctl enabled [on|off|toggle]
 mixerctl status | playing | last
 ```
 
-`<app>` is an app's name or bundle ID. Volumes above 100 and `boost` need Volume Boost on (iOS 17 and later).
+`<app>` is an app's name or bundle ID. Volumes above 100 and `boost` need Volume Boost on (not available on iOS 16).
 
 ## Requirements
 
@@ -119,7 +119,7 @@ Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo
 | Path | What |
 | --- | --- |
 | `Tweak.x` | SpringBoard: player pages, the volume mixer, the solo button, Now Playing handling, and the commands `mixerctl` sends |
-| `audio/` | Mixing and Volume Boost in `audiomxd` (iOS 17 and later); `audio/Boost.h` is the limiter, tested by `tools/boost-test.c` on a Mac |
+| `audio/` | Mixing and Volume Boost in `audiomxd` (iOS 17 and later); `audio/Boost.h` is the limiter (also used by `audio14/` and `audio15/`), tested by `tools/boost-test.c` on a Mac |
 | `audio15/`, `audio14/` | Mixing in `mediaserverd` (iOS 14 to 16) |
 | `app/` | Helper inside media apps: reports each app's own playing state |
 | `playermodule/` | Mixer Player, the Control Center player (CCSupport bundle) |

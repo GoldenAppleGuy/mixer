@@ -259,7 +259,7 @@
 			<string>Lets each app's volume and a master volume go above 100%, up to the maximum. Master Boost raises every app in the mixer. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting: Gentle recovers slowly and sounds smoother, Punchy is louder but can pump. A lower ceiling leaves more headroom for Bluetooth headphones. With the limiter off, boosted sound can distort.</string>
 			<key>label</key>
 			<string>Volume Boost</string>
-			<key>requiresiOS17</key>
+			<key>boost</key>
 			<true/>
 		</dict>
 		<dict>
@@ -275,7 +275,7 @@
 			<string>VolumeBoost</string>
 			<key>label</key>
 			<string>Volume Boost</string>
-			<key>requiresiOS17</key>
+			<key>boost</key>
 			<true/>
 		</dict>
 		<dict>
@@ -293,7 +293,7 @@
 			<string>MaxBoost</string>
 			<key>label</key>
 			<string>Maximum Boost</string>
-			<key>requiresiOS17</key>
+			<key>boost</key>
 			<true/>
 			<key>validTitles</key>
 			<array>
@@ -319,7 +319,7 @@
 			<string>Limiter</string>
 			<key>label</key>
 			<string>Limiter</string>
-			<key>requiresiOS17</key>
+			<key>boost</key>
 			<true/>
 		</dict>
 		<dict>
@@ -337,7 +337,7 @@
 			<string>LimiterRelease</string>
 			<key>label</key>
 			<string>Limiter Release</string>
-			<key>requiresiOS17</key>
+			<key>boost</key>
 			<true/>
 			<key>validTitles</key>
 			<array>
@@ -367,7 +367,7 @@
 			<string>LimiterCeiling</string>
 			<key>label</key>
 			<string>Limiter Ceiling</string>
-			<key>requiresiOS17</key>
+			<key>boost</key>
 			<true/>
 			<key>validTitles</key>
 			<array>

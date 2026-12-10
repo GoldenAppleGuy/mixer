@@ -611,20 +611,6 @@ static void mixApplySession(id s, float target) {
     } @catch (NSException *e) { blog(@"VOL exception %@ %@", e.name, e.reason); }
 }
 
-typedef struct { float master; BOOL limit; float releaseMs; float ceilingDB; NSSet *apps; } MXBoostSettings;
-static MXBoostSettings mixBoostSettings(void) {
-    NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:@(BOOSTFILE)];
-    NSNumber *m = b[@"master"], *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"];
-    NSArray *a = b[@"apps"];
-    MXBoostSettings s;
-    s.apps = [a isKindOfClass:NSArray.class] ? [NSSet setWithArray:a] : [NSSet set];
-    s.master = fminf(fmaxf([m isKindOfClass:NSNumber.class] ? m.floatValue : 1.0f, 1.0f), 2.0f);
-    s.limit = [l isKindOfClass:NSNumber.class] ? l.boolValue : YES;
-    s.releaseMs = fminf(fmaxf([r isKindOfClass:NSNumber.class] ? r.floatValue : 80.0f, 10.0f), 1000.0f);
-    s.ceilingDB = fminf(fmaxf([c isKindOfClass:NSNumber.class] ? c.floatValue : -1.0f, -6.0f), 0.0f);
-    return s;
-}
-
 static void mixCycle(void) {
     @autoreleasepool {
         if (!mixerAPI) return;
@@ -633,7 +619,7 @@ static void mixCycle(void) {
         id mgr = mixMgr();
         NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
         NSMutableArray *out = [NSMutableArray array];
-        MXBoostSettings bs = mixBoostSettings();
+        MXBoostSettings bs = mxBoostSettings(@(BOOSTFILE));
         static NSSet *lastMasterApps;
         if (!lastMasterApps || ![bs.apps isEqualToSet:lastMasterApps]) {
             lastMasterApps = bs.apps;

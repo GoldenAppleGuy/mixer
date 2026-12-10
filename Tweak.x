@@ -135,6 +135,10 @@ static NSString *msSessionsPath(void) {
     return [msAudioDir() stringByAppendingPathComponent:@"sessions.plist"];
 }
 
+static NSString *msBoostPath(void) {
+    return [msSessionsPath().stringByDeletingLastPathComponent stringByAppendingPathComponent:@"boost.plist"];
+}
+
 static NSString *msVolumesPath(void) {
     return [msSessionsPath().stringByDeletingLastPathComponent stringByAppendingPathComponent:@"volumes.plist"];
 }
@@ -1510,7 +1514,7 @@ static BOOL msSendToBrowser(unsigned int cmd, NSString *host) {
 // volumes.plist sits next to whichever sessions.plist is in use (iOS 14/15: MixerAudio14/15 in mediaserverd reads it)
 #define VOLFILEP msVolumesPath().UTF8String
 #define SESFILEP MIXDIRP "sessions.plist"
-#define BOOSTP MIXDIRP "boost.plist" // master boost, { master: 1.0..2.0 }; audiomxd reads it
+#define BOOSTP msBoostPath().UTF8String // master boost, { master: 1.0..2.0 }; the audio part reads it
 #define AVOLNOTE "com.goldenappleguy.mixer.audio.volumes"
 #define MIXEROFFPATH STATEDIR "/mixer.off"
 
@@ -1536,14 +1540,12 @@ static void msSyncServiceVolumeFile(void) {
         } @catch (NSException *e) {}
     });
 }
-// Volume boost (iOS 17+): per-app volumes up to MaxBoost, and master boost. Off by default; without it nothing above 100% is written.
+// Volume boost (iOS 14, 15 and 17+): per-app volumes up to MaxBoost, and master boost. Off by default; without it nothing above 100% is written.
 static BOOL msVolumeBoost(void) { return [msPref(@"VolumeBoost") boolValue]; }
 static double msMaxBoost(void) { return [msPref(@"MaxBoost") integerValue] == 150 ? 1.5 : 2.0; }
-static BOOL msIOS17(void) {
-    if (@available(iOS 17, *)) return YES;
-    return NO;
-}
-static double msVolumeTop(void) { return msIOS17() && msVolumeBoost() ? msMaxBoost() : 1.0; }
+// iOS 14, 15 and 17+ have a boost engine; iOS 16 hasn't been tried
+static BOOL msBoostSupported(void) { return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 16; }
+static double msVolumeTop(void) { return msBoostSupported() && msVolumeBoost() ? msMaxBoost() : 1.0; }
 
 static void mixerWriteVolumeKeys(NSArray *keys, float v) {
     v = fminf(fmaxf(v, 0.0f), (float)msVolumeTop());
@@ -3734,7 +3736,7 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), words[c]]));
     }
     if ([verb isEqualToString:@"boost"]) {
-        if (!msIOS17()) FAIL(@"Volume Boost needs iOS 17 or later");
+        if (!msBoostSupported()) FAIL(@"Volume Boost isn't available on iOS 16");
         NSString *arg = rest.count ? [rest.firstObject lowercaseString] : @"status";
         NSString *boostNote = [NSString stringWithFormat:@"volume boost %@, max %ld%%", msVolumeBoost() ? @"on" : @"off", lround(msVolumeTop() * 100)];
         if ([arg isEqualToString:@"status"]) {

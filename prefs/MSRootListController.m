@@ -238,11 +238,9 @@ static void MSRegisterSelectedFirstListController(void) {
         _chosenRows = matching(@"dependsOn", @"MixMode");
         PSSpecifier *mode = matching(@"key", @"MixMode").firstObject;
         if (!(mode && [[self readPreferenceValue:mode] boolValue])) [specifiers removeObjectsInArray:_chosenRows];
-        BOOL ios17 = NO;
-        if (@available(iOS 17, *)) ios17 = YES;
-        if (!ios17) {
+        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion == 16) { // no boost there
             [specifiers removeObjectsInArray:[specifiers filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(PSSpecifier *specifier, NSDictionary *bindings) {
-                return [[specifier propertyForKey:@"requiresiOS17"] boolValue];
+                return [[specifier propertyForKey:@"boost"] boolValue];
             }]]];
         }
         PSSpecifier *ccGroup = matching(@"id", @"ControlCenterGroup").firstObject;
