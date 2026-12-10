@@ -30,7 +30,7 @@ Mixer_CFLAGS = -fobjc-arc
 ifeq ($(MEMTEST),1)
 Mixer_CFLAGS += -DMS_MEMTEST=1
 endif
-Mixer_FRAMEWORKS = Foundation UIKit
+Mixer_FRAMEWORKS = Foundation UIKit AVFoundation
 ifeq ($(SIM),1)
 Mixer_LOGOS_DEFAULT_GENERATOR = internal
 endif

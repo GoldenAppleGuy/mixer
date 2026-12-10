@@ -314,7 +314,7 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
             [p.play addTarget:self action:@selector(playTapped:) forControlEvents:UIControlEventTouchUpInside];
             [p.prev addTarget:self action:@selector(prevTapped:) forControlEvents:UIControlEventTouchUpInside];
             [p.next addTarget:self action:@selector(nextTapped:) forControlEvents:UIControlEventTouchUpInside];
-            p.output = [self makeOutput];
+            p.output = [self makeOutputFor:b];
             p.mixerButton = [self makeMixerButton];
             // tap the artwork to open the app
             p.art.userInteractionEnabled = YES;
@@ -355,6 +355,11 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
     [self updateDots];
 }
 
+- (UIView *)makeOutputFor:(NSString *)app {
+    SEL oba = NSSelectorFromString(@"outputButton:forApp:");
+    if (app && [bridge() respondsToSelector:oba]) return ((UIView *(*)(id, SEL, CGFloat, NSString *))objc_msgSend)(bridge(), oba, 36, app);
+    return [self makeOutput];
+}
 - (UIView *)makeOutput {
     SEL ob = NSSelectorFromString(@"outputButton:");
     return [bridge() respondsToSelector:ob] ? ((UIView *(*)(id, SEL, CGFloat))objc_msgSend)(bridge(), ob, 36) : nil;

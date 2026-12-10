@@ -1,6 +1,7 @@
 #import <Foundation/Foundation.h>
 #import "MXLog.h"
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import "CRButtonLook.h"
 #import <dlfcn.h>
 #import <objc/runtime.h>
@@ -1738,6 +1739,73 @@ static void msAddUnityNotch(UISlider *s) {
 }
 @end
 
+// ---- per-app output (1.2 prototype). Mixer's audiomxd side (MultiProbe for now) reads outputs.plist
+// { displayID: "speaker" } and moves the app's audio live; no entry = the app follows the phone's output.
+#define MSOUTFILE "/var/mobile/Library/Caches/com.apple.audiomxd/outputs.plist"
+#define MSOUTNOTE "com.goldenappleguy.multiprobe.outputs"
+static NSString *const MSAppOutputsChanged = @"MSAppOutputsChanged";
+static BOOL msMultiOutput(void) {
+    // the audiomxd part that can do it is installed (prototype: MultiProbe)
+    return access("/var/jb/Library/MobileSubstrate/DynamicLibraries/MultiProbe.dylib", F_OK) == 0
+        || access("/Library/MobileSubstrate/DynamicLibraries/MultiProbe.dylib", F_OK) == 0;
+}
+static NSString *msAppOutput(NSString *app) {
+    if (!app) return nil;
+    id v = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE][app];
+    return [v isKindOfClass:NSString.class] ? v : nil;
+}
+static void msSetAppOutput(NSString *app, NSString *output) {
+    if (!app) return;
+    NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] mutableCopy] ?: [NSMutableDictionary dictionary];
+    if (output) d[app] = output; else [d removeObjectForKey:app];
+    [d writeToFile:@MSOUTFILE atomically:YES];
+    notify_post(MSOUTNOTE);
+    mslog(@"OUTPUT %@ -> %@", app, output ?: @"phone output");
+    [NSNotificationCenter.defaultCenter postNotificationName:MSAppOutputsChanged object:nil];
+}
+// the phone's current output, through MediaPlayer's volume controller (follows AirPlay, unlike SpringBoard's own session)
+static id msVolumeController(void) {
+    static id c; static dispatch_once_t once;
+    dispatch_once(&once, ^{ Class k = NSClassFromString(@"MPVolumeController"); c = k ? [k new] : nil; });
+    return c;
+}
+static NSString *msRouteLabel(void) {
+    id c = msVolumeController();
+    NSString *l = [c respondsToSelector:NSSelectorFromString(@"volumeControlLabel")] ? ((NSString *(*)(id, SEL))objc_msgSend)(c, NSSelectorFromString(@"volumeControlLabel")) : nil;
+    return [l isKindOfClass:NSString.class] && l.length ? l : nil;
+}
+static AVAudioSessionPortDescription *msRoutePort(void) { return AVAudioSession.sharedInstance.currentRoute.outputs.firstObject; }
+static BOOL msRouteIsAirPlay(void) {
+    NSString *l = msRouteLabel();
+    AVAudioSessionPortDescription *o = msRoutePort();
+    if ([o.portType isEqualToString:AVAudioSessionPortAirPlay]) return YES;
+    if (!l || (o.portName && [l isEqualToString:o.portName])) return NO;
+    return ![l isEqualToString:UIDevice.currentDevice.model] && ![l isEqualToString:UIDevice.currentDevice.name] && ![l isEqualToString:@"iPhone"];
+}
+static BOOL msRouteIsBuiltIn(void) {
+    if (msRouteIsAirPlay()) return NO;
+    NSString *t = msRoutePort().portType;
+    return !t || [t isEqualToString:AVAudioSessionPortBuiltInSpeaker] || [t isEqualToString:AVAudioSessionPortBuiltInReceiver];
+}
+static NSString *msRouteName(void) {
+    if (msRouteIsBuiltIn()) return @"iPhone";
+    return msRouteLabel() ?: msRoutePort().portName ?: @"Headphones";
+}
+static NSString *msRouteSymbol(void) {
+    if (msRouteIsAirPlay()) {
+        NSString *l = msRouteLabel().lowercaseString;
+        return [l containsString:@"tv"] ? @"appletv.fill" : [l containsString:@"homepod"] ? @"homepod.fill" : @"airplayaudio";
+    }
+    if (msRouteIsBuiltIn()) return @"iphone.gen3";
+    AVAudioSessionPortDescription *o = msRoutePort();
+    NSString *n = o.portName.lowercaseString ?: @"";
+    if ([n containsString:@"airpods max"]) return @"airpodsmax";
+    if ([n containsString:@"airpods pro"]) return @"airpodspro";
+    if ([n containsString:@"airpods"]) return @"airpods";
+    if ([o.portType isEqualToString:AVAudioSessionPortCarAudio]) return @"car.fill";
+    return @"headphones";
+}
+
 // output button. A round button (no animated glyph) that opens iOS's own output picker by pressing the
 // button inside a hidden AVRoutePickerView. Shared by the mixer rows and Mixer Player (through MSMediaBridge
 // +outputButton:, which gives the bare glyph with no circle so it can be larger). A press lights it briefly.
@@ -1745,6 +1813,10 @@ static void msAddUnityNotch(UISlider *s) {
 @property (nonatomic, strong) UIView *picker;
 @property (nonatomic, strong) UIView *glow;
 @property (nonatomic) BOOL plain;
+@property (nonatomic) CGFloat glyphSize;
+// per-app output: the app this button picks an output for (a mixer row), or a block that gives it (Mixer Player)
+@property (nonatomic, copy) NSString *app;
+@property (nonatomic, copy) NSString *(^appProvider)(void);
 @end
 @implementation MSOutputButton
 + (instancetype)buttonWithSize:(CGFloat)size { return [self buttonWithSize:size plain:NO]; }
@@ -1766,7 +1838,8 @@ static void msAddUnityNotch(UISlider *s) {
     b.glow.userInteractionEnabled = NO;
     b.glow.alpha = 0;
     [b addSubview:b.glow];
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:size * (plain ? 0.58 : 0.42) weight:UIImageSymbolWeightSemibold];
+    b.glyphSize = size * (plain ? 0.58 : 0.42);
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:b.glyphSize weight:UIImageSymbolWeightSemibold];
     [b setImage:[UIImage systemImageNamed:symbol ?: @"airplayaudio" withConfiguration:cfg] forState:UIControlStateNormal];
     b.tintColor = UIColor.whiteColor;
     b.accessibilityLabel = symbol ? @"Volume Mixer" : @"Output";
@@ -1812,7 +1885,61 @@ static UIButton *msFindButton(UIView *v) {
     }
     return nil;
 }
+- (NSString *)currentApp { return self.appProvider ? self.appProvider() : self.app; }
+- (void)setApp:(NSString *)app { _app = [app copy]; [self setupAppMenu]; }
+- (void)setAppProvider:(NSString *(^)(void))p { _appProvider = [p copy]; [self setupAppMenu]; }
+// With the audiomxd part installed, a tap opens a menu: the phone's output, iPhone Speaker (when the phone plays
+// somewhere else), and Other Outputs (iOS's picker, for the whole phone). Without it, a tap opens iOS's picker as before.
+- (void)setupAppMenu {
+    if (!msMultiOutput()) return;
+    __weak MSOutputButton *weakSelf = self;
+    if (@available(iOS 15.0, *)) { // the menu is built each time it opens (uncached deferred element)
+        UIDeferredMenuElement *items = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
+            MSOutputButton *me = weakSelf;
+            done(me ? [me menuItems] : @[]);
+        }];
+        self.menu = [UIMenu menuWithTitle:@"" children:@[items]];
+    } else return;
+    self.showsMenuAsPrimaryAction = YES;
+    [NSNotificationCenter.defaultCenter removeObserver:self name:MSAppOutputsChanged object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(refreshGlyph) name:MSAppOutputsChanged object:nil];
+    [self refreshGlyph];
+}
+- (NSArray<UIMenuElement *> *)menuItems {
+    NSString *app = [self currentApp];
+    if (!app) return @[];
+    BOOL speaker = [msAppOutput(app) isEqualToString:@"speaker"];
+    BOOL builtIn = msRouteIsBuiltIn();
+    NSMutableArray *items = [NSMutableArray array];
+    UIAction *route = [UIAction actionWithTitle:msRouteName() image:[UIImage systemImageNamed:msRouteSymbol()] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, nil); }];
+    route.state = speaker && !builtIn ? UIMenuElementStateOff : UIMenuElementStateOn;
+    if (@available(iOS 15.0, *)) route.subtitle = @"Phone Output";
+    [items addObject:route];
+    if (!builtIn) {
+        UIAction *spk = [UIAction actionWithTitle:@"iPhone Speaker" image:[UIImage systemImageNamed:@"iphone.gen3"] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, @"speaker"); }];
+        spk.state = speaker ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:spk];
+    }
+    __weak MSOutputButton *weakSelf = self;
+    UIAction *other = [UIAction actionWithTitle:@"Other Outputs" image:[UIImage systemImageNamed:@"airplayaudio"] identifier:nil handler:^(UIAction *a) {
+        // after the menu has gone
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf openPicker]; });
+    }];
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[other]]];
+    return items;
+}
+// the glyph shows an iPhone while the app plays on the speaker and something else is the phone's output
+- (void)refreshGlyph {
+    NSString *app = [self currentApp];
+    BOOL speaker = app && [msAppOutput(app) isEqualToString:@"speaker"] && !msRouteIsBuiltIn();
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:self.glyphSize ?: 18 weight:UIImageSymbolWeightSemibold];
+    [self setImage:[UIImage systemImageNamed:speaker ? @"iphone.gen3" : @"airplayaudio" withConfiguration:cfg] forState:UIControlStateNormal];
+}
 - (void)tapped {
+    if (self.showsMenuAsPrimaryAction) return; // the menu handles it
+    [self openPicker];
+}
+- (void)openPicker {
     UIButton *inner = msFindButton(self.picker);
     mslog(@"OUTPUT picker %@", inner ? @"opened" : @"MISSING inner button");
     [inner sendActionsForControlEvents:UIControlEventTouchUpInside];
@@ -2650,6 +2777,7 @@ static void msOpenApp(NSString *b) {
         MSOutputButton *route = [MSOutputButton buttonWithSize:32 plain:YES]; // same look as Mixer Player's
         route.frame = CGRectMake(rv.bounds.size.width - 46, 4, 32, 32);
         route.accessibilityIdentifier = [@"route-" stringByAppendingString:d];
+        route.app = d;
         [content addSubview:route];
         [self.rowsContent addSubview:rv];
         [wave setRunning:[row[@"playing"] boolValue]];
@@ -3073,6 +3201,11 @@ static NSString *msAppName(NSString *bundle) {
 @end
 @implementation MSMediaBridge
 + (UIView *)outputButton:(CGFloat)size { return [MSOutputButton buttonWithSize:size plain:YES]; }
++ (UIView *)outputButton:(CGFloat)size forApp:(NSString *)app {
+    MSOutputButton *b = [MSOutputButton buttonWithSize:size plain:YES];
+    b.app = app;
+    return b;
+}
 + (UIButton *)mixerButton:(CGFloat)size { return [MSOutputButton buttonWithSize:size plain:YES symbol:@"slider.horizontal.3"]; }
 // 1 = Control Center is showing, 0 = not, -1 = can't tell (the module then goes by its window)
 + (int)controlCenterShowing {
