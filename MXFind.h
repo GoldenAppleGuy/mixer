@@ -191,22 +191,24 @@ done:
     return ok;
 }
 
-// A guard around installing a hook. If the daemon dies while installing, it leaves the marker behind, and the
-// next launch skips that hook for the rest of this boot instead of dying again and again. A new boot tries
-// again. mxHookBegin: false = skip the hook.
+// A guard around installing a hook. If the daemon dies while installing, it leaves the marker behind. After two
+// such deaths in a row the hook is skipped for the rest of this boot instead of dying again and again; a new boot
+// tries again. Two, so that one outside restart landing mid-install doesn't count. mxHookBegin: false = skip.
 #include <sys/sysctl.h>
 static __attribute__((unused)) bool mxHookBegin(const char *marker) {
     char boot[64] = {0}, was[64] = {0};
     size_t len = sizeof boot - 1;
     if (sysctlbyname("kern.bootsessionuuid", boot, &len, NULL, 0) || !boot[0]) return true;
+    int deaths = 0;
     FILE *f = fopen(marker, "r");
     if (f) {
-        size_t got = fread(was, 1, sizeof was - 1, f); was[got] = 0;
+        int n = 0;
+        if (fscanf(f, "%63s %d", was, &n) >= 1 && !strcmp(was, boot)) deaths = n + 1;
         fclose(f);
-        if (!strcmp(was, boot)) return false;
+        if (deaths >= 2) return false;
     }
     f = fopen(marker, "w");
-    if (f) { fputs(boot, f); fclose(f); }
+    if (f) { fprintf(f, "%s %d", boot, deaths); fclose(f); }
     return true;
 }
 static __attribute__((unused)) void mxHookEnd(const char *marker) { remove(marker); }

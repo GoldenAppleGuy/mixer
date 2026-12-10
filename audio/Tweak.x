@@ -789,7 +789,7 @@ static void mixerStart(void) {
         if (mxHookBegin(MIXDIR "should.installing")) {
             MSHookFunction(mxSign(fn), (void *)my_should, (void **)&orig_should);
             mxHookEnd(MIXDIR "should.installing");
-        } else blog(@"build %s: hook skipped: audiomxd died installing it earlier this boot", build);
+        } else blog(@"build %s: hook skipped: audiomxd died twice installing it this boot", build);
         Class c = objc_getClass("MXCoreSession");
         if (c && [c instancesRespondToSelector:@selector(mixesWithEveryone)] && [c instancesRespondToSelector:@selector(hostProcessAttribution)])
             %init(Web, MXCoreSession = c);

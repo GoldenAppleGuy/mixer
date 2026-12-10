@@ -4,7 +4,5 @@
 for d in /var/mobile/Library/Caches/com.apple.audiomxd /var/mobile/Library/Caches/com.apple.mediaserverd /var/mobile/Library/Caches/com.goldenappleguy.mixer /var/mobile/Library/Caches/com.goldenappleguy.mixer/cmd; do
     mkdir -p "$d" && chown mobile:mobile "$d"
 done
-# this restart is ours: don't let Volume Boost's crash guard count it against boost
-rm -f /var/mobile/Library/Caches/com.apple.audiomxd/boost.armed
 killall audiomxd 2>/dev/null || killall mediaserverd 2>/dev/null
 exit 0

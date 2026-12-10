@@ -147,7 +147,7 @@ static uintptr_t mxbTextLo, mxbTextHi;
 static NSMutableArray *mxbRecs;
 static NSObject *mxbLock;
 static dispatch_queue_t mxbQueue;
-static dispatch_source_t mxbTimer, mxbArmTimer;
+static dispatch_source_t mxbTimer;
 static bool mxbTimerOn;
 
 static __attribute__((unused)) float mxbLoadF(_Atomic uint32_t *a) {
@@ -334,21 +334,6 @@ static void mxbSetDebugTimer(bool on) {
     mxbTimerOn = on;
 }
 
-// Crash guard: boost.armed is written when boost turns on and removed 60 s after the latest activation.
-static void mxbArm(void) {
-    FILE *f = fopen(MIXDIR "boost.armed", "w");
-    if (f) {
-        fprintf(f, "%ld\n", (long)time(NULL));
-        fclose(f);
-    }
-    if (!mxbArmTimer) {
-        mxbArmTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mxbQ());
-        dispatch_source_set_event_handler(mxbArmTimer, ^{ unlink(MIXDIR "boost.armed"); });
-        dispatch_resume(mxbArmTimer);
-    }
-    dispatch_source_set_timer(mxbArmTimer, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 1 * NSEC_PER_SEC);
-}
-
 // Called from mixCycle (not real-time): publishes activity, the limiter settings and the debug flag.
 static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs, float ceilingDB) {
     MXBoostParams p = mxBoostMakeParams(limit, releaseMs, ceilingDB);
@@ -357,8 +342,7 @@ static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs
     atomic_store(&mxbLimitOn, limit ? 1 : 0);
     mxbStoreF(&mxbRelMs, releaseMs);
     mxbStoreF(&mxbCeilDB, ceilingDB);
-    bool wasActive = atomic_exchange(&mxbActive, active ? 1 : 0);
-    if (active && !wasActive && mxbInstalled) mxbArm();
+    atomic_store(&mxbActive, active ? 1 : 0);
     atomic_store(&mxbDebug, debug ? 1 : 0);
     if (mxbInstalled) mxbSetDebugTimer(debug);
 }
@@ -369,16 +353,9 @@ static void mxBoostInstall(void) {
     mxbRecs = [NSMutableArray array];
     mxBoostSetState(false, false, true, 80.0f, -1.0f); // defaults until the first mixer cycle publishes the prefs
     if (access(MIXDIR "boost.off", F_OK) == 0) { blog(@"BOOST hook skipped: boost.off present"); return; }
-    if (access(MIXDIR "boost.armed", F_OK) == 0) {
-        FILE *f = fopen(MIXDIR "boost.off", "w");
-        if (f) fclose(f);
-        unlink(MIXDIR "boost.armed");
-        blog(@"BOOST guard tripped: boost.armed present at load (audiomxd died within 60 s of boost activation); wrote boost.off, hook not installed");
-        return;
-    }
     void *fn = dlsym(RTLD_DEFAULT, "AudioDeviceCreateIOProcID");
     if (!fn || !mxbFindAudioToolboxText()) { blog(@"BOOST hook not installed: AudioDeviceCreateIOProcID %s, AudioToolbox __TEXT %s", fn ? "found" : "missing", mxbTextHi ? "found" : "missing"); return; }
-    if (!mxHookBegin(MIXDIR "boost.installing")) { blog(@"BOOST hook skipped: audiomxd died installing it earlier this boot"); return; }
+    if (!mxHookBegin(MIXDIR "boost.installing")) { blog(@"BOOST hook skipped: audiomxd died twice installing it this boot"); return; }
     MSHookFunction(fn, (void *)mxbCreateIOProcID, &mxbOrigCreate); // from dlsym: already signed
     mxHookEnd(MIXDIR "boost.installing");
     mxbInstalled = mxbOrigCreate != NULL;
