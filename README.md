@@ -35,8 +35,9 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **Off by default**: turn it on in Settings under Volume Boost. Turning it off puts boosted volumes back to 100%.
 - **Per app up to 200%**: each app's slider goes past 100%, to 150% or 200% (Maximum Boost). A notch marks 100%, and the slider snaps there with a small buzz.
 - **Limiter**: boosted sound is held under a ceiling, so it gets louder without distorting. It can be turned off (boosted sound can then distort).
-- **Limiter Release**: Gentle (200 ms) recovers slowly and sounds smoother, Normal (80 ms) is the default, Punchy (30 ms) is louder but can pump.
-- **Limiter Ceiling**: -1 dB by default; -3 dB or -0.3 dB leave more or less headroom (more headroom suits Bluetooth headphones).
+- **Ceiling**: the highest level the limiter lets through, -12 to 0 dB (default -1). Higher is louder; lower leaves more headroom for Bluetooth headphones.
+- **Release**: how fast it recovers after a peak, 10 to 500 ms (default 80). Shorter is louder but can pump.
+- **Hold**: how long it waits before recovering, 0 to 50 ms (default 5). Longer sounds steadier.
 - **iOS 14, 15 and 17 or later**: on iOS 16 the volume mixer stays at 100%.
 
 ### Solo button

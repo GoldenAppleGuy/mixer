@@ -1638,22 +1638,19 @@ static BOOL msLimiterOn(void) {
     NSNumber *on = msPref(@"Limiter");
     return on ? on.boolValue : YES;
 }
-static NSInteger msLimiterRelease(void) {
-    NSNumber *r = msPref(@"LimiterRelease");
-    NSInteger v = r ? r.integerValue : 1;
-    return v >= 0 && v <= 2 ? v : 1;
-}
-static NSInteger msLimiterCeiling(void) {
-    NSNumber *c = msPref(@"LimiterCeiling");
-    NSInteger v = c ? c.integerValue : 10;
-    return v == 30 || v == 3 ? v : 10;
+// A limiter number from prefs, kept in range
+static double msLimiterValue(NSString *key, double def, double min, double max) {
+    NSNumber *n = msPref(key);
+    double v = [n isKindOfClass:NSNumber.class] ? n.doubleValue : def;
+    return isfinite(v) ? MAX(min, MIN(max, v)) : def;
 }
 // boost.plist: the limiter settings from prefs, for the audio part
 static void msWriteBoostPlist(void) {
-    NSInteger rel = msLimiterRelease(), c = msLimiterCeiling();
     @try {
-        [@{@"limiter": @(msLimiterOn()), @"releaseMs": @(rel == 0 ? 200 : rel == 2 ? 30 : 80),
-           @"ceilingDB": @(c == 30 ? -3.0 : c == 3 ? -0.3 : -1.0)} writeToFile:@(BOOSTP) atomically:YES];
+        [@{@"limiter": @(msLimiterOn()),
+           @"ceilingDB": @(msLimiterValue(@"LimiterCeilingDB", -1, -12, 0)),
+           @"releaseMs": @(msLimiterValue(@"LimiterReleaseMs", 80, 10, 1000)),
+           @"holdMs": @(msLimiterValue(@"LimiterHoldMs", 5, 0, 50))} writeToFile:@(BOOSTP) atomically:YES];
         notify_post(AVOLNOTE);
     } @catch (NSException *e) { mslog(@"boost write exception %@", e.name); }
 }

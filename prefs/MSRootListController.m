@@ -603,7 +603,7 @@ static Class MSPaddedSliderClass(Class base) {
         message:[NSString stringWithFormat:MSLocalized(@"From %1$@ to %2$@."), [self numberText:min], [self textForValue:max]]
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.keyboardType = [self decimals] ? UIKeyboardTypeDecimalPad : UIKeyboardTypeNumberPad;
+        field.keyboardType = min < 0 ? UIKeyboardTypeNumbersAndPunctuation : [self decimals] ? UIKeyboardTypeDecimalPad : UIKeyboardTypeNumberPad;
         field.text = [self numberText:slider.value];
         field.clearButtonMode = UITextFieldViewModeWhileEditing;
     }];

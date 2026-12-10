@@ -285,7 +285,7 @@ static void writeSessionList(void) {
             [out addObject:row];
         } @catch (NSException *e) {}
     }
-    mxBoostSetState(anyBoost && bs.limit, switchOnDebug, bs.limit, bs.releaseMs, bs.ceilingDB);
+    mxBoostSetState(anyBoost && bs.limit, switchOnDebug, bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     if (!data || [data isEqualToData:lastListData]) return;
     lastListData = data;

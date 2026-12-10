@@ -162,11 +162,11 @@
       "domain": "com.goldenappleguy.mixer", "key": "MaxBoost", "notify": "com.goldenappleguy.mixer/changed" },
     { "id": "limiter", "title": "Limiter", "type": "switch", "default": true,
       "domain": "com.goldenappleguy.mixer", "key": "Limiter", "notify": "com.goldenappleguy.mixer/changed" },
-    { "id": "limiter_release", "title": "Limiter Release", "type": "choice", "default": 1,
-      "choices": [ { "value": 0, "label": "Gentle" }, { "value": 1, "label": "Normal" }, { "value": 2, "label": "Punchy" } ],
-      "domain": "com.goldenappleguy.mixer", "key": "LimiterRelease", "notify": "com.goldenappleguy.mixer/changed" },
-    { "id": "limiter_ceiling", "title": "Limiter Ceiling", "type": "choice", "default": 10,
-      "choices": [ { "value": 30, "label": "-3 dB" }, { "value": 10, "label": "-1 dB" }, { "value": 3, "label": "-0.3 dB" } ],
-      "domain": "com.goldenappleguy.mixer", "key": "LimiterCeiling", "notify": "com.goldenappleguy.mixer/changed" }
+    { "id": "limiter_release", "title": "Limiter Release", "type": "choice", "default": 80,
+      "choices": [ { "value": 200, "label": "200 ms" }, { "value": 80, "label": "80 ms" }, { "value": 30, "label": "30 ms" } ],
+      "domain": "com.goldenappleguy.mixer", "key": "LimiterReleaseMs", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "limiter_ceiling", "title": "Limiter Ceiling", "type": "choice", "default": -1,
+      "choices": [ { "value": -3, "label": "-3 dB" }, { "value": -1, "label": "-1 dB" }, { "value": 0, "label": "0 dB" } ],
+      "domain": "com.goldenappleguy.mixer", "key": "LimiterCeilingDB", "notify": "com.goldenappleguy.mixer/changed" }
   ]
 }
