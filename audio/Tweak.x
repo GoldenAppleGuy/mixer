@@ -559,7 +559,7 @@ static int my_should(void *in, void *victim, uint64_t flag) {
 #define SESFILE MIXDIR "sessions.plist"  // audiomxd writes: array of session dicts
 #define VOLNOTE "com.goldenappleguy.mixer.audio.volumes"
 #define SESNOTE "com.goldenappleguy.mixer.audio.sessions"
-#define BOOSTFILE MIXDIR "boost.plist"   // SpringBoard writes: { master: 1.0..2.0 }
+#define BOOSTFILE MIXDIR "boost.plist"   // SpringBoard writes the limiter settings
 #define BOOSTDEBUG MIXDIR "boost.debug"  // exists = per-buffer boost stats in the log
 #import "Boost.h"
 
@@ -620,12 +620,6 @@ static void mixCycle(void) {
         NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
         NSMutableArray *out = [NSMutableArray array];
         MXBoostSettings bs = mxBoostSettings(@(BOOSTFILE));
-        static NSSet *lastMasterApps;
-        if (!lastMasterApps || ![bs.apps isEqualToSet:lastMasterApps]) {
-            lastMasterApps = bs.apps;
-            blog(@"VOL master applies to: %@", [[bs.apps.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "]);
-        }
-        float master = off ? 1.0f : bs.master; // master boost multiplies the sessions of real apps (bs.apps)
         BOOL anyBoost = NO;
         for (id s in sessions) {
             @try {
@@ -636,16 +630,12 @@ static void mixCycle(void) {
                 BOOL hosted = [d isEqualToString:@"com.apple.WebKit.GPU"] || isServiceDisplay(d);
                 NSNumber *v = hosted ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
                 float app = fminf(fmaxf(v ? v.floatValue : 1.0f, 0.0f), 4.0f);
-                // master boost only for real apps (SpringBoard's list): daemons and telephony keep their own level
-                BOOL boosted = [bs.apps containsObject:hosted ? effectiveID(s) : d] || (hosted && [bs.apps containsObject:d]);
-                float target = boosted ? fminf(fmaxf(app * master, 0.0f), 4.0f) : app;
+                float target = app;
                 // without the output stage (boost.off, or the hook didn't go in) nothing can limit: stay at 100%
                 if (!mxbInstalled) target = fminf(target, 1.0f);
                 if (!off) mixApplySession(s, target);
                 if (!off && target > 1.001f) anyBoost = YES;
                 int pid = sessionRealPID(s);
-                // the row shows the app's own level, not the product with master boost (which can be exactly
-                // 100%, with no duck at all: 50% x 200%)
                 NSMutableDictionary *row = [@{@"displayID": d, @"name": [s clientName] ?: @"",
                                  @"pid": @(pid), @"playing": @([s isPlaying] ? 1 : 0),
                                  @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : app)} mutableCopy];

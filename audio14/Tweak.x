@@ -235,12 +235,11 @@ static void writeSessionList(void) {
                                           @"volume": @1.0, @"mixes": @(getMixes(s) != 0)} mutableCopy];
             NSNumber *v = volumes[d];
             float app = volOn && [v isKindOfClass:NSNumber.class] ? fminf(fmaxf(v.floatValue, 0.0f), 4.0f) : 1.0f;
-            // master boost only for real apps (SpringBoard's list), as on iOS 17
-            float target = volOn && ([bs.apps containsObject:d]) ? fminf(app * bs.master, 4.0f) : app;
+            float target = app;
             if (!mxbInstalled) target = fminf(target, 1.0f); // nothing could limit it
             if (target > 1.001f) anyBoost = YES;
             @try { applyVolume(s, key, target, playing, reapply && playing); } @catch (NSException *e) { plog(@"VOL exception %@", e.name); }
-            row[@"volume"] = @(app); // the app's own level, not the product with master boost
+            row[@"volume"] = @(app);
             [out addObject:row];
         } @catch (NSException *e) {}
     }

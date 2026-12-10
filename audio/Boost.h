@@ -1,4 +1,4 @@
-// MixerAudio output boost (audiomxd on iOS 17+, mediaserverd on iOS 14 and 15). Per-app duck above 1.0 and master boost both reach the final mix as
+// MixerAudio output boost (audiomxd on iOS 17+, mediaserverd on iOS 14 and 15). A per-app duck above 1.0 reaches the final mix as
 // float32 and can go over full scale, so every boosted output goes through a peak limiter with a -1 dBFS ceiling.
 // The DSP core below is pure C and builds on macOS (define MX_BOOST_TEST for the Mac test in tools/boost-test.c).
 // The iOS part (guarded by !MX_BOOST_TEST) must be included after blog(), MIXDIR and MXFind.h / substrate.h.
@@ -381,15 +381,12 @@ static void mxBoostInstall(void) {
     blog(@"BOOST AudioDeviceCreateIOProcID wrap %@ (AudioToolbox __TEXT 0x%lx-0x%lx)", mxbInstalled ? @"installed" : @"FAILED", (unsigned long)mxbTextLo, (unsigned long)mxbTextHi);
 }
 
-typedef struct { float master; BOOL limit; float releaseMs; float ceilingDB; NSSet *apps; } MXBoostSettings;
+typedef struct { BOOL limit; float releaseMs; float ceilingDB; } MXBoostSettings;
 // boost.plist, written by SpringBoard next to volumes.plist
 static MXBoostSettings mxBoostSettings(NSString *path) {
     NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:path];
-    NSNumber *m = b[@"master"], *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"];
-    NSArray *a = b[@"apps"];
+    NSNumber *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"];
     MXBoostSettings s;
-    s.apps = [a isKindOfClass:NSArray.class] ? [NSSet setWithArray:a] : [NSSet set];
-    s.master = fminf(fmaxf([m isKindOfClass:NSNumber.class] ? m.floatValue : 1.0f, 1.0f), 2.0f);
     s.limit = [l isKindOfClass:NSNumber.class] ? l.boolValue : YES;
     s.releaseMs = fminf(fmaxf([r isKindOfClass:NSNumber.class] ? r.floatValue : 80.0f, 10.0f), 1000.0f);
     s.ceilingDB = fminf(fmaxf([c isKindOfClass:NSNumber.class] ? c.floatValue : -1.0f, -6.0f), 0.0f);

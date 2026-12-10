@@ -256,7 +256,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Lets each app's volume and a master volume go above 100%, up to the maximum. Master Boost raises every app in the mixer. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting: Gentle recovers slowly and sounds smoother, Punchy is louder but can pump. A lower ceiling leaves more headroom for Bluetooth headphones. With the limiter off, boosted sound can distort.</string>
+			<string>Lets each app's volume go above 100%, up to the maximum. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting: Gentle recovers slowly and sounds smoother, Punchy is louder but can pump. A lower ceiling leaves more headroom for Bluetooth headphones. With the limiter off, boosted sound can distort.</string>
 			<key>label</key>
 			<string>Volume Boost</string>
 			<key>boost</key>

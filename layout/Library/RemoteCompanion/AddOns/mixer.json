@@ -24,22 +24,6 @@
       "banner": { "subtitle": "{out}", "failed": "No such app" }
     },
     {
-      "command": "boost",
-      "name": "Master Boost",
-      "icon": "speaker.wave.3.fill",
-      "options": [
-        { "id": "mode", "title": "Master Boost", "choices": [
-          { "word": "off", "label": "Off" },
-          { "word": "status", "label": "Status" } ] }
-      ],
-      "input": { "title": "Master Boost", "placeholder": "150" },
-      "run": [
-        { "exec": ["{jbroot}/usr/bin/mixerctl", "boost", "{input}"], "as": "out", "stopOnError": true, "if": { "var": "mode", "unset": true } },
-        { "exec": ["{jbroot}/usr/bin/mixerctl", "boost", "{mode}"], "as": "out", "stopOnError": true }
-      ],
-      "banner": { "subtitle": "{out}", "failed": "Volume Boost is off" }
-    },
-    {
       "command": "playback",
       "name": "App Playback",
       "icon": "playpause.fill",
