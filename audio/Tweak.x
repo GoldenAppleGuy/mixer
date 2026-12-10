@@ -631,8 +631,8 @@ static void mixCycle(void) {
                 NSNumber *v = hosted ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
                 float app = fminf(fmaxf(v ? v.floatValue : 1.0f, 0.0f), 4.0f);
                 float target = app;
-                // without the output stage (boost.off, or the hook didn't go in) nothing can limit: stay at 100%
-                if (!mxbInstalled) target = fminf(target, 1.0f);
+                // until an output is limited (boost.off, no hook, or no output wrapped) nothing goes above 100%
+                if (!mxBoostReady()) target = fminf(target, 1.0f);
                 if (!off) mixApplySession(s, target);
                 if (!off && target > 1.001f) anyBoost = YES;
                 int pid = sessionRealPID(s);

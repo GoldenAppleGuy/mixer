@@ -121,6 +121,7 @@ static __attribute__((unused)) bool mxBoostProcess(MXBoostState *st, AudioBuffer
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <dispatch/dispatch.h>
+#include <notify.h>
 
 // AudioObjectID / AudioDeviceIOProc are not declared by the iOS 26.2 SDK's CoreAudio headers; same ABI as CoreAudio's.
 typedef uint32_t MXBAudioObjectID;
@@ -145,6 +146,10 @@ static _Atomic uint32_t mxbCeiling, mxbRel, mxbLimitOn; // limiter params as the
 static _Atomic uint32_t mxbRelMs, mxbCeilDB;            // the same settings in their own units, for the debug line
 static void *mxbOrigCreate;
 static bool mxbInstalled;
+// set once a media output has actually been wrapped: on a system that names or opens its outputs differently the
+// hook goes in but nothing gets limited, and then nothing may go above 100% either
+static _Atomic bool mxbAttached;
+static __attribute__((unused)) bool mxBoostReady(void) { return atomic_load(&mxbAttached); }
 static uintptr_t mxbTextLo, mxbTextHi;
 static NSMutableArray *mxbRecs;
 static NSObject *mxbLock;
@@ -294,6 +299,7 @@ static int mxbFloatOutput(MXBAudioObjectID dev, AudioStreamBasicDescription *f) 
     return f->mFormatID == 'lpcm' && (f->mFormatFlags & 1 /* float */) && f->mBitsPerChannel == 32;
 }
 
+static dispatch_queue_t mxbQ(void);
 static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *client, MXBIOProcID *outID) {
     uintptr_t caller = mxbStrip(__builtin_return_address(0));
     if (!proc || caller < mxbTextLo || caller >= mxbTextHi)
@@ -314,7 +320,11 @@ static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *cl
     mxbStoreF(&rec->minLim, 1.0f);
     @synchronized (mxbLock) { [mxbRecs addObject:[NSValue valueWithPointer:rec]]; }
     blog(@"BOOST wrap dev=%u kind=media uid=%@ name=%@ format=%@", dev, uid, name ?: @"?", format);
-    return ((MXBCreateFn)mxbOrigCreate)(dev, mxbIOProc, rec, outID);
+    OSStatus made = ((MXBCreateFn)mxbOrigCreate)(dev, mxbIOProc, rec, outID);
+    // the first limited output: have the volumes applied again, now that levels above 100% are allowed
+    if (made == 0 && !atomic_exchange(&mxbAttached, true))
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), mxbQ(), ^{ notify_post("com.goldenappleguy.mixer.audio.volumes"); });
+    return made;
 }
 
 static dispatch_queue_t mxbQ(void) {
