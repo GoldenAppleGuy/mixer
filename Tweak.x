@@ -1510,6 +1510,7 @@ static BOOL msSendToBrowser(unsigned int cmd, NSString *host) {
 // volumes.plist sits next to whichever sessions.plist is in use (iOS 14/15: MixerAudio14/15 in mediaserverd reads it)
 #define VOLFILEP msVolumesPath().UTF8String
 #define SESFILEP MIXDIRP "sessions.plist"
+#define BOOSTP MIXDIRP "boost.plist" // master boost, { master: 1.0..2.0 }; audiomxd reads it
 #define AVOLNOTE "com.goldenappleguy.mixer.audio.volumes"
 #define MIXEROFFPATH STATEDIR "/mixer.off"
 
@@ -1535,19 +1536,52 @@ static void msSyncServiceVolumeFile(void) {
         } @catch (NSException *e) {}
     });
 }
+// Volume boost (iOS 17+): per-app volumes up to MaxBoost, and master boost. Off by default; without it nothing above 100% is written.
+static BOOL msVolumeBoost(void) { return [msPref(@"VolumeBoost") boolValue]; }
+static double msMaxBoost(void) { return [msPref(@"MaxBoost") integerValue] == 150 ? 1.5 : 2.0; }
+static BOOL msIOS17(void) {
+    if (@available(iOS 17, *)) return YES;
+    return NO;
+}
+static double msVolumeTop(void) { return msIOS17() && msVolumeBoost() ? msMaxBoost() : 1.0; }
+
 static void mixerWriteVolumeKeys(NSArray *keys, float v) {
+    v = fminf(fmaxf(v, 0.0f), (float)msVolumeTop());
     dispatch_async(fileq, ^{
         @try {
             NSMutableDictionary *vols = [[NSDictionary dictionaryWithContentsOfFile:@(VOLFILEP)] mutableCopy] ?: [NSMutableDictionary dictionary];
             for (NSString *k in keys) {
                 if (![k isKindOfClass:NSString.class] || !k.length) continue;
-                if (v < 0.999f) vols[k] = @(v);
+                if (fabsf(v - 1.0f) >= 0.001f) vols[k] = @(v);
                 else [vols removeObjectForKey:k];
             }
             msSyncServiceVolume(vols);
             [[vols copy] writeToFile:@(VOLFILEP) atomically:YES];
             notify_post(AVOLNOTE);
         } @catch (NSException *e) { mslog(@"mixer write exception %@", e.name); }
+    });
+}
+// The limit came down (Volume Boost off, or a lower Maximum Boost): per-app volumes above it come down too.
+// With boost off the master goes back to 100%.
+static float msWriteBoostPlist(float v);
+static void msClampBoost(void) {
+    float top = (float)msVolumeTop();
+    if (!msVolumeBoost()) msWriteBoostPlist(1.0f);
+    dispatch_async(fileq, ^{
+        @try {
+            NSMutableDictionary *vols = [[NSDictionary dictionaryWithContentsOfFile:@(VOLFILEP)] mutableCopy];
+            BOOL changed = NO;
+            for (NSString *k in vols.allKeys) {
+                if ([vols[k] floatValue] <= top + 0.001f) continue;
+                if (top > 1.001f) vols[k] = @(top);
+                else [vols removeObjectForKey:k]; // 100% is stored as no entry
+                changed = YES;
+            }
+            if (changed) {
+                [[vols copy] writeToFile:@(VOLFILEP) atomically:YES];
+                notify_post(AVOLNOTE);
+            }
+        } @catch (NSException *e) { mslog(@"boost reset exception %@", e.name); }
     });
 }
 static void mixerWriteVolumeRow(NSDictionary *row, float v) {
@@ -1577,6 +1611,106 @@ static UIImage *msPillImage(CGFloat size, CGFloat alpha, BOOL filled) {
         [p fill];
     }];
     return [img resizableImageWithCapInsets:UIEdgeInsetsMake(0, size / 2, 0, size / 2) resizingMode:UIImageResizingModeStretch];
+}
+
+// Master boost (boost.plist { master }): the one reader and writer, shared by the master row and mixerctl boost.
+static float msReadMasterBoost(void) {
+    NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:@(BOOSTP)];
+    NSNumber *m = b[@"master"];
+    float v = [m isKindOfClass:NSNumber.class] ? m.floatValue : 1.0f;
+    return fminf(fmaxf(v, 1.0f), (float)msVolumeTop());
+}
+// The limiter settings as audiomxd reads them from boost.plist. Read on the main thread.
+static BOOL msLimiterOn(void) {
+    NSNumber *on = msPref(@"Limiter");
+    return on ? on.boolValue : YES;
+}
+static NSInteger msLimiterRelease(void) {
+    NSNumber *r = msPref(@"LimiterRelease");
+    NSInteger v = r ? r.integerValue : 1;
+    return v >= 0 && v <= 2 ? v : 1;
+}
+static NSInteger msLimiterCeiling(void) {
+    NSNumber *c = msPref(@"LimiterCeiling");
+    NSInteger v = c ? c.integerValue : 10;
+    return v == 30 || v == 3 ? v : 10;
+}
+static NSString *msLimiterText(void) {
+    if (!msLimiterOn()) return @"limiter off";
+    NSArray *names = @[@"Gentle", @"Normal", @"Punchy"];
+    NSInteger c = msLimiterCeiling();
+    NSString *ceil = c == 30 ? @"-3 dB" : c == 3 ? @"-0.3 dB" : @"-1 dB";
+    return [NSString stringWithFormat:@"limiter on, %@, %@", names[msLimiterRelease()], ceil];
+}
+// The apps master boost applies to: the bundle IDs of real, launchable apps among the audio sessions (main thread)
+static NSArray *msLastBoostApps;
+static BOOL msIsLaunchableApp(NSString *bundle) {
+    BOOL real = NO;
+    @try {
+        Class ac = objc_getClass("SBApplicationController");
+        id ctl = ac ? ((id (*)(id, SEL))objc_msgSend)(ac, @selector(sharedInstance)) : nil;
+        if (ctl && [ctl respondsToSelector:@selector(applicationWithBundleIdentifier:)]) {
+            id app = ((id (*)(id, SEL, id))objc_msgSend)(ctl, @selector(applicationWithBundleIdentifier:), bundle);
+            real = app != nil;
+        }
+    } @catch (NSException *e) {
+    }
+    return real;
+}
+static NSDictionary *msBoostDict(float master) {
+    NSInteger rel = msLimiterRelease(), c = msLimiterCeiling();
+    return @{@"master": @(master), @"limiter": @(msLimiterOn()),
+             @"releaseMs": @(rel == 0 ? 200 : rel == 2 ? 30 : 80),
+             @"ceilingDB": @(c == 30 ? -3.0 : c == 3 ? -0.3 : -1.0),
+             @"apps": msLastBoostApps ?: @[]};
+}
+// The one writer for boost.plist: the master gain and the limiter from prefs. Clamped to [1, top].
+static float msWriteBoostPlist(float v) {
+    v = fminf(fmaxf(v, 1.0f), (float)msVolumeTop());
+    @try {
+        [msBoostDict(v) writeToFile:@(BOOSTP) atomically:YES];
+        notify_post(AVOLNOTE);
+    } @catch (NSException *e) { mslog(@"boost write exception %@", e.name); }
+    return v;
+}
+static float msWriteMasterBoost(float v) { return msWriteBoostPlist(v); }
+
+// Recompute the apps list from the sessions (SpringBoard's app controller: main thread). Written only when it changes.
+static void msUpdateBoostApps(void) {
+    NSMutableSet *set = [NSMutableSet set];
+    for (NSDictionary *s in msLoadSessions()) {
+        NSString *host = [s[@"host"] isKindOfClass:NSString.class] ? s[@"host"] : nil;
+        NSString *candidate = host.length ? host : s[@"displayID"];
+        if ([candidate isKindOfClass:NSString.class] && candidate.length && msIsLaunchableApp(candidate)) [set addObject:candidate];
+    }
+    NSArray *apps = [set.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    if ([apps isEqualToArray:msLastBoostApps]) return;
+    msLastBoostApps = apps;
+    msWriteBoostPlist(msReadMasterBoost());
+}
+
+// Volume sliders above 100%: a buzz when a drag enters the 100% zone, and the value sticks to 100% inside it
+static BOOL msSnapZone;
+static void msSnapToUnity(UISlider *s) {
+    if (msVolumeTop() <= 1.0) return;
+    if (fabsf(s.value - 1.0f) >= 0.04f) { msSnapZone = NO; return; }
+    if (!msSnapZone) {
+        msSnapZone = YES;
+        static UISelectionFeedbackGenerator *gen;
+        if (!gen) gen = [UISelectionFeedbackGenerator new];
+        [gen selectionChanged];
+    }
+    s.value = 1.0f;
+}
+// A notch at 100% on a slider that runs past it (drawn over the track; under the white thumb it is invisible)
+static void msAddUnityNotch(UISlider *s) {
+    CGRect track = [s trackRectForBounds:s.bounds];
+    CGRect thumb = [s thumbRectForBounds:s.bounds trackRect:track value:1.0f];
+    UIView *n = [[UIView alloc] initWithFrame:CGRectMake(CGRectGetMidX(thumb) - 1, CGRectGetMidY(track) - 4, 2, 8)];
+    n.backgroundColor = [UIColor colorWithWhite:1 alpha:0.5];
+    n.layer.cornerRadius = 1;
+    n.userInteractionEnabled = NO;
+    [s addSubview:n];
 }
 
 // Compact "making sound" badge: Apple's own equalizer vocabulary for exactly the binary fact the
@@ -2298,6 +2432,69 @@ static void msOpenApp(NSString *b) {
 }
 
 
+// The master boost row: above the app rows (and the empty note), only while Volume Boost is on
+- (CGFloat)addMasterRowAtY:(CGFloat)y width:(CGFloat)w {
+    CGFloat h = 60;
+    UIView *rv = [[UIView alloc] initWithFrame:CGRectMake(10, y, w - 20, h)];
+    CGFloat volW = rv.bounds.size.width - 58 - 12 - 46; // the width of a progress row's volume slider, percentage to its right
+    rv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    rv.layer.cornerCurve = kCACornerCurveContinuous;
+    rv.layer.cornerRadius = MAX(12.0, self.layer.cornerRadius - 4.0);
+    rv.clipsToBounds = YES;
+    rv.accessibilityIdentifier = @"master-row";
+    UIImageSymbolConfiguration *icfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
+    UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(14, 11, 28, 28)];
+    icon.image = [[UIImage systemImageNamed:@"speaker.wave.3.fill" withConfiguration:icfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    icon.tintColor = UIColor.whiteColor;
+    icon.contentMode = UIViewContentModeCenter;
+    [rv addSubview:icon];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(58, 7, rv.bounds.size.width - 58 - 60, 18)];
+    label.text = @"Master Boost";
+    label.textColor = UIColor.whiteColor;
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [rv addSubview:label];
+    UILabel *pct = [[UILabel alloc] initWithFrame:CGRectMake(58 + volW + 6, 24 + 8, 40, 16)];
+    pct.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(msReadMasterBoost() * 100)];
+    pct.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    pct.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    pct.textAlignment = NSTextAlignmentRight;
+    pct.tag = 5990;
+    [rv addSubview:pct];
+    UISlider *s = [[UISlider alloc] initWithFrame:CGRectMake(58, 24, volW, 32)];
+    [s setMinimumTrackImage:msPillImage(13, 0.9, YES) forState:UIControlStateNormal];
+    [s setMaximumTrackImage:msPillImage(13, 0.25, YES) forState:UIControlStateNormal];
+    [s setThumbImage:msPillImage(20, 1.0, YES) forState:UIControlStateNormal];
+    s.minimumValue = 1;
+    s.maximumValue = msVolumeTop();
+    s.value = msReadMasterBoost();
+    s.accessibilityIdentifier = @"vol-master";
+    [s addTarget:self action:@selector(masterChanged:) forControlEvents:UIControlEventValueChanged];
+    [s addTarget:self action:@selector(masterTouchDown:) forControlEvents:UIControlEventTouchDown];
+    [s addTarget:self action:@selector(masterTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [rv addSubview:s];
+    [self.rowsContent addSubview:rv];
+    return y + h + 6;
+}
+- (void)masterTouchDown:(UISlider *)s { msSnapZone = NO; }
+- (void)masterChanged:(UISlider *)s {
+    msSnapToUnity(s);
+    UILabel *pct = (UILabel *)[s.superview viewWithTag:5990];
+    pct.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(s.value * 100)];
+    static NSTimeInterval lastCommit;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - lastCommit >= 0.1) {
+        lastCommit = now;
+        msWriteMasterBoost(s.value);
+    }
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(commitMaster:) object:s];
+    [self performSelector:@selector(commitMaster:) withObject:s afterDelay:0.12];
+}
+- (void)commitMaster:(UISlider *)s { msWriteMasterBoost(s.value); }
+- (void)masterTouchUp:(UISlider *)s {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(commitMaster:) object:s];
+    msWriteMasterBoost(s.value);
+}
+
 - (void)rebuild {
     self.builtWidth = self.bounds.size.width;
     if (!self.rowsView) {
@@ -2319,8 +2516,10 @@ static void msOpenApp(NSString *b) {
     for (UIView *v in self.subviews) if (v.tag == 999999) [self sendSubviewToBack:v];
     CGFloat w = self.bounds.size.width;
     if (w < 100) return;
+    CGFloat y = 10;
+    if (msVolumeTop() > 1.0) y = [self addMasterRowAtY:y width:w];
     if (!self.rowsData.count) {
-        UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(0, 30, w, 40)];
+        UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(0, y + 20, w, 40)];
         empty.text = @"No active audio sessions";
         empty.textColor = UIColor.whiteColor;
         empty.textAlignment = NSTextAlignmentCenter;
@@ -2330,7 +2529,6 @@ static void msOpenApp(NSString *b) {
         self.rowsView.contentSize = self.bounds.size;
         return;
     }
-    CGFloat y = 10;
     NSUInteger rowIndex = 0;
     for (NSDictionary *row in self.rowsData) {
         rowIndex++;
@@ -2471,7 +2669,7 @@ static void msOpenApp(NSString *b) {
         CGFloat baseW = rv.bounds.size.width - 58 - sliderRight - 4;
         CGFloat volW = hasProg ? rv.bounds.size.width - 58 - 12 - 46 : baseW;
         UILabel *pct = [[UILabel alloc] initWithFrame:hasProg ? CGRectMake(58 + volW + 6, 82, 40, 16)
-                                                              : CGRectMake(rv.bounds.size.width - rightReserve - 40, 7, 36, 20)];
+                                                              : CGRectMake(rv.bounds.size.width - rightReserve - 44, 7, 40, 20)];
         pct.text = [NSString stringWithFormat:@"%d%%", (int)lroundf([row[@"volume"] floatValue] * 100)];
         pct.textColor = [UIColor colorWithWhite:1 alpha:0.7];
         pct.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
@@ -2483,13 +2681,14 @@ static void msOpenApp(NSString *b) {
         [slider setMaximumTrackImage:msPillImage(13, 0.25, YES) forState:UIControlStateNormal];
         [slider setThumbImage:msPillImage(20, 1.0, YES) forState:UIControlStateNormal];
         slider.minimumValue = 0;
-        slider.maximumValue = 1;
+        slider.maximumValue = msVolumeTop();
         slider.value = [row[@"volume"] floatValue];
         slider.tag = rowIndex;
         [slider addTarget:self action:@selector(sliderChanged:) forControlEvents:UIControlEventValueChanged];
         [slider addTarget:self action:@selector(sliderTouchDown:) forControlEvents:UIControlEventTouchDown];
         [slider addTarget:self action:@selector(sliderTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
         [content addSubview:slider];
+        if (msVolumeTop() > 1.0) msAddUnityNotch(slider);
 
         if (canPlay) {
             UIButton *btn = [[UIButton alloc] initWithFrame:CGRectMake(rv.bounds.size.width - 48, hasProg ? (rowH - 36) / 2 : 36, 36, 36)];
@@ -2719,16 +2918,33 @@ static NSString *msTimeText(double t) {
             }
         }
     }
+    // the master row follows boost.plist when another writer changes it (mixerctl), not on every tick
+    static struct timespec boostMTime;
+    struct stat bst;
+    struct timespec mt = stat(BOOSTP, &bst) == 0 ? bst.st_mtimespec : (struct timespec){0, 0};
+    if (mt.tv_sec != boostMTime.tv_sec || mt.tv_nsec != boostMTime.tv_nsec) {
+        boostMTime = mt;
+        for (UIView *rv in self.rowsContent.subviews) {
+            if (![rv.accessibilityIdentifier isEqualToString:@"master-row"]) continue;
+            for (UIView *c in rv.subviews) {
+                if (![c isKindOfClass:UISlider.class] || ((UISlider *)c).tracking) continue;
+                ((UISlider *)c).value = msReadMasterBoost();
+                UILabel *pct = (UILabel *)[rv viewWithTag:5990];
+                pct.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(((UISlider *)c).value * 100)];
+            }
+        }
+    }
 }
 
 - (void)sliderTouchDown:(UISlider *)s {
-    mslog(@"MIXER sliderTouchDown tag=%ld", (long)s.tag); self.tracking = YES; }
+    mslog(@"MIXER sliderTouchDown tag=%ld", (long)s.tag); self.tracking = YES; msSnapZone = NO; }
 - (void)sliderTouchUp:(UISlider *)s {
     self.tracking = NO;
     NSUInteger idx = s.tag - 1;
     if (idx < self.rowsData.count) mixerWriteVolumeRow(self.rowsData[idx], s.value);
 }
 - (void)sliderChanged:(UISlider *)s {
+    msSnapToUnity(s);
     UILabel *pct = [self viewWithTag:5000 + s.tag] ?: [s.superview viewWithTag:5000 + s.tag];
     if (!pct) for (UIView *v in s.superview.subviews) if (v.tag == 5000 + s.tag) { pct = (UILabel *)v; break; }
     pct.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(s.value * 100)];
@@ -3408,7 +3624,7 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     NSString *verb = args.firstObject.lowercaseString ?: @"";
     NSArray *rest = args.count > 1 ? [args subarrayWithRange:NSMakeRange(1, args.count - 1)] : @[];
     NSString *restText = [rest componentsJoinedByString:@" "];
-    NSString *usage = @"usage: mixerctl volume <app> <0-100|up|down|mute|unmute> | play|pause|toggle|next|previous [app] | "
+    NSString *usage = @"usage: mixerctl volume <app> <0-200|up|down|mute|unmute> | boost [100-200|off|status] | play|pause|toggle|next|previous [app] | "
                        "hide|unhide <app> | mixing [on|off|toggle] | mix [all|chosen] | web [app|chosen|never] | enabled [on|off|toggle] | status | playing | last";
     #define FAIL(msg) return @{@"code": @1, @"out": (msg)}
     #define OK(msg) return @{@"code": @0, @"out": (msg)}
@@ -3517,6 +3733,28 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         NSArray *words = @[@"Playing", @"Paused", @"", @"", @"Next Track", @"Previous Track"];
         OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), words[c]]));
     }
+    if ([verb isEqualToString:@"boost"]) {
+        if (!msIOS17()) FAIL(@"Volume Boost needs iOS 17 or later");
+        NSString *arg = rest.count ? [rest.firstObject lowercaseString] : @"status";
+        NSString *boostNote = [NSString stringWithFormat:@"volume boost %@, max %ld%%", msVolumeBoost() ? @"on" : @"off", lround(msVolumeTop() * 100)];
+        if ([arg isEqualToString:@"status"]) {
+            NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:@(BOOSTP)];
+            double master = b[@"master"] ? [b[@"master"] doubleValue] : 1.0;
+            OK(([NSString stringWithFormat:@"master boost %ld%%, %@, %@", lround(master * 100), boostNote, msLimiterText()]));
+        }
+        if ([arg isEqualToString:@"off"]) {
+            msWriteMasterBoost(1.0f);
+            OK(@"master boost 100%");
+        }
+        if (!msVolumeBoost()) FAIL(@"Volume boost is off: turn it on in Mixer's settings first");
+        NSScanner *sc = [NSScanner scannerWithString:[arg stringByReplacingOccurrencesOfString:@"%" withString:@""]];
+        double n;
+        if (rest.count != 1 || ![sc scanDouble:&n] || !sc.isAtEnd) FAIL(usage);
+        double want = n / 100.0;
+        double v = msWriteMasterBoost((float)round(want * 100) / 100);
+        NSString *note = want > msMaxBoost() + 0.001 ? [NSString stringWithFormat:@" (limited to max %ld%%)", lround(msMaxBoost() * 100)] : @"";
+        OK(([NSString stringWithFormat:@"master boost %ld%%%@", lround(v * 100), note]));
+    }
     if ([verb isEqualToString:@"volume"]) {
         if (rest.count < 2) FAIL(usage);
         NSString *level = [rest.lastObject lowercaseString];
@@ -3539,11 +3777,14 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
             if (![sc scanDouble:&n] || !sc.isAtEnd) FAIL(usage);
             v = n / 100.0;
         }
-        v = MAX(0, MIN(1, round(v * 100) / 100));
+        double top = msVolumeTop();
+        double want = v;
+        v = MAX(0, MIN(top, round(v * 100) / 100));
         [muted writeToFile:mutedPath atomically:YES];
         mixerWriteVolumeKeys(@[b], (float)v);
         if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
-        OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), v < 0.001 ? @"Muted" : msPercent(v)]));
+        NSString *note = want > top + 0.001 ? (msVolumeBoost() ? [NSString stringWithFormat:@" (limited to max %ld%%)", lround(top * 100)] : @" (volume boost is off: limited to 100%)") : @"";
+        OK(([NSString stringWithFormat:@"%@: %@%@", msNameOf(b), v < 0.001 ? @"Muted" : msPercent(v), note]));
     }
     FAIL(usage);
     #undef FAIL
@@ -3730,9 +3971,16 @@ static void resolveMediaRemote(void) {
             } @catch (NSException *e) { mslog(@"SIMCHK exception %@ %@", e.name, e.reason); }
         });
 #endif
+        int boostAppsToken;
+        notify_register_dispatch("com.goldenappleguy.mixer.audio.sessions", &boostAppsToken, dispatch_get_main_queue(), ^(int t) { msUpdateBoostApps(); });
+        // deferred like the mix filter: the app controller isn't ready while SpringBoard is starting
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ msUpdateBoostApps(); });
         int prefsToken;
         notify_register_dispatch("com.goldenappleguy.mixer/changed", &prefsToken, dispatch_get_main_queue(), ^(int t) {
             msReloadPrefs();
+            msClampBoost();
+            msWriteBoostPlist(msReadMasterBoost()); // the limiter settings reach audiomxd at once; the master stays
+            if (activeMixerView && !activeMixerView.hidden) [activeMixerView rebuild];
             msWriteMixFilter();
             msPublishMixing();
         });

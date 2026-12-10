@@ -191,6 +191,26 @@ done:
     return ok;
 }
 
+// A guard around installing a hook. If the daemon dies while installing, it leaves the marker behind, and the
+// next launch skips that hook for the rest of this boot instead of dying again and again. A new boot tries
+// again. mxHookBegin: false = skip the hook.
+#include <sys/sysctl.h>
+static __attribute__((unused)) bool mxHookBegin(const char *marker) {
+    char boot[64] = {0}, was[64] = {0};
+    size_t len = sizeof boot - 1;
+    if (sysctlbyname("kern.bootsessionuuid", boot, &len, NULL, 0) || !boot[0]) return true;
+    FILE *f = fopen(marker, "r");
+    if (f) {
+        size_t got = fread(was, 1, sizeof was - 1, f); was[got] = 0;
+        fclose(f);
+        if (!strcmp(was, boot)) return false;
+    }
+    f = fopen(marker, "w");
+    if (f) { fputs(boot, f); fclose(f); }
+    return true;
+}
+static __attribute__((unused)) void mxHookEnd(const char *marker) { remove(marker); }
+
 #ifdef __OBJC__
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
@@ -214,9 +234,11 @@ static __attribute__((unused)) int mxAudioGeneration(void) {
     return core ? 15 : 14;
 }
 
+// Strips first, so a pointer that is already signed (from dlsym) is safe too: signing one twice corrupts it
+// on about half of all boots.
 static __attribute__((unused)) void *mxSign(void *fn) {
 #if __has_feature(ptrauth_calls)
-    return fn ? ptrauth_sign_unauthenticated(fn, ptrauth_key_function_pointer, 0) : NULL;
+    return fn ? ptrauth_sign_unauthenticated(ptrauth_strip(fn, ptrauth_key_function_pointer), ptrauth_key_function_pointer, 0) : NULL;
 #else
     return fn;
 #endif

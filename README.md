@@ -30,6 +30,16 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **Time Remaining**: shows the time left instead of the length.
 - **Mixer Volumes**: a small Control Center button that opens the mixer on its own.
 
+### Volume Boost
+
+- **Off by default**: turn it on in Settings under Volume Boost. Turning it off puts boosted volumes back to 100%.
+- **Per app up to 200%**: each app's slider goes past 100%, to 150% or 200% (Maximum Boost). A notch marks 100%, and the slider snaps there with a small buzz.
+- **Master Boost**: a slider above the apps, from 100% to the maximum. It raises every app in the mixer: each app's level is multiplied by it (an app at 150% with Master Boost at 200% plays at 300%, up to 400%). Alarms, ringtones and calls keep their normal volume.
+- **Limiter**: boosted sound is held under a ceiling, so it gets louder without distorting. It can be turned off (boosted sound can then distort).
+- **Limiter Release**: Gentle (200 ms) recovers slowly and sounds smoother, Normal (80 ms) is the default, Punchy (30 ms) is louder but can pump.
+- **Limiter Ceiling**: -1 dB by default; -3 dB or -0.3 dB leave more or less headroom (more headroom suits Bluetooth headphones).
+- **iOS 17 and later**: on earlier systems the volume mixer stays at 100%.
+
 ### Solo button
 
 - When a new sound starts while another plays, a button offers to pause the others.
@@ -47,17 +57,18 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 
 With [RemoteCompanion](https://github.com/saihgupr/remotecompanion) 4.5 or later, Mixer adds an add-on there:
 
-- **Actions**: set or change an app's volume, mute it, play, pause or skip in a given app, hide or show an app, turn mixing on or off, switch between all apps and chosen apps, set Web Audio, turn Mixer on or off, and read its status.
+- **Actions**: set or change an app's volume, mute it, set Master Boost (or turn it off or read it), play, pause or skip in a given app, hide or show an app, turn mixing on or off, switch between all apps and chosen apps, set Web Audio, turn Mixer on or off, and read its status.
 - **Trigger**: an app starting to play, or the last one stopping.
 - **Conditions**: how many apps are playing, and whether mixing is on.
-- **Settings**: Mixer's main settings, on the add-on's page in RemoteCompanion.
+- **Settings**: Mixer's main settings, including Volume Boost, Maximum Boost and the limiter settings, on the add-on's page in RemoteCompanion.
 
 ### Command line
 
 `mixerctl` controls Mixer from a terminal or a script (the add-on uses it):
 
 ```
-mixerctl volume <app> <0-100|up|down|mute|unmute>
+mixerctl volume <app> <0-200|up|down|mute|unmute>
+mixerctl boost [100-200|off|status]
 mixerctl play|pause|toggle|next|previous [app]
 mixerctl hide|unhide <app>
 mixerctl mixing [on|off|toggle]
@@ -67,7 +78,7 @@ mixerctl enabled [on|off|toggle]
 mixerctl status | playing | last
 ```
 
-`<app>` is an app's name or bundle ID.
+`<app>` is an app's name or bundle ID. Volumes above 100 and `boost` need Volume Boost on (iOS 17 and later).
 
 ## Requirements
 
@@ -108,7 +119,7 @@ Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo
 | Path | What |
 | --- | --- |
 | `Tweak.x` | SpringBoard: player pages, the volume mixer, the solo button, Now Playing handling, and the commands `mixerctl` sends |
-| `audio/` | Mixing in `audiomxd` (iOS 17 and later) |
+| `audio/` | Mixing and Volume Boost in `audiomxd` (iOS 17 and later); `audio/Boost.h` is the limiter, tested by `tools/boost-test.c` on a Mac |
 | `audio15/`, `audio14/` | Mixing in `mediaserverd` (iOS 14 to 16) |
 | `app/` | Helper inside media apps: reports each app's own playing state |
 | `playermodule/` | Mixer Player, the Control Center player (CCSupport bundle) |

@@ -1,0 +1,387 @@
+// MixerAudio output boost (iOS 17, audiomxd). Per-app duck above 1.0 and master boost both reach the final mix as
+// float32 and can go over full scale, so every boosted output goes through a peak limiter with a -1 dBFS ceiling.
+// The DSP core below is pure C and builds on macOS (define MX_BOOST_TEST for the Mac test in tools/boost-test.c).
+// The iOS part (guarded by !MX_BOOST_TEST) must be included after blog(), MIXDIR and MXFind.h / substrate.h.
+#pragma once
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <string.h>
+#include <CoreAudio/CoreAudioTypes.h>
+
+typedef struct { float env; int hold; float g; int primed; } MXBoostState;
+#define MXB_HOLD 240            // 5 ms at 48 kHz
+
+// ceiling: linear limiter ceiling (-1 dBFS by default: headroom for AAC to AirPods); rel: envelope release per frame
+typedef struct { float ceiling, rel; bool limit; } MXBoostParams;
+static const MXBoostParams mxBoostDefaultParams __attribute__((unused)) = {0.891f, 0.99973962f, true}; // 80 ms release
+
+// dB below full scale -> linear ceiling; release time in ms at 48 kHz -> per-frame envelope coefficient
+static __attribute__((unused)) MXBoostParams mxBoostMakeParams(bool limit, float releaseMs, float ceilingDB) {
+    MXBoostParams p = {powf(10.0f, ceilingDB / 20.0f), expf(-1.0f / (releaseMs / 1000.0f * 48000.0f)), limit};
+    return p;
+}
+
+typedef struct { float minLim; uint32_t limited; } MXBoostStats;
+
+// Every buffer b has ch_b = mNumberChannels (>= 1) and frames_b = mDataByteSize / (4 * ch_b); all frames must match.
+static __attribute__((unused)) bool mxBoostLayout(const AudioBufferList *abl, uint32_t *frames) {
+    if (!abl || abl->mNumberBuffers == 0) return false;
+    uint32_t n = 0;
+    for (uint32_t b = 0; b < abl->mNumberBuffers; b++) {
+        const AudioBuffer *buf = &abl->mBuffers[b];
+        if (buf->mNumberChannels < 1 || !buf->mData) return false;
+        uint32_t bytes = 4 * buf->mNumberChannels;
+        if (buf->mDataByteSize % bytes) return false;
+        uint32_t f = buf->mDataByteSize / bytes;
+        if (b == 0) n = f;
+        else if (f != n) return false;
+    }
+    *frames = n;
+    return true;
+}
+
+static __attribute__((unused)) bool mxBoostSamplesOK(const AudioBufferList *abl) {
+    for (uint32_t b = 0; b < abl->mNumberBuffers; b++) {
+        const float *x = (const float *)abl->mBuffers[b].mData;
+        uint32_t count = abl->mBuffers[b].mDataByteSize / sizeof(float);
+        for (uint32_t i = 0; i < count; i++) {
+            float v = fabsf(x[i]);
+            if (!(v <= 64.0f)) return false; // also catches NaN
+        }
+    }
+    return true;
+}
+
+static __attribute__((unused)) bool mxBoostRun(MXBoostState *st, AudioBufferList *abl, float target, const MXBoostParams *p, MXBoostStats *stats) {
+    uint32_t frames;
+    if (!st || !p || !mxBoostLayout(abl, &frames) || !isfinite(target) || !mxBoostSamplesOK(abl)) return false;
+    if (!st->primed) {
+        st->g = 1.0f;
+        st->env = 0;
+        st->hold = 0;
+        st->primed = 1;
+    }
+    if (!p->limit) {
+        st->env = 0;
+        st->hold = 0;
+    }
+    for (uint32_t i = 0; i < frames; i++) {
+        float g = st->g + (target - st->g) * (float)(i + 1) / (float)frames;
+        float lim = 1.0f;
+        if (p->limit) {
+            float m = 0;
+            for (uint32_t b = 0; b < abl->mNumberBuffers; b++) {
+                uint32_t ch = abl->mBuffers[b].mNumberChannels;
+                const float *x = (const float *)abl->mBuffers[b].mData;
+                for (uint32_t c = 0; c < ch; c++) {
+                    float a = fabsf(x[i * ch + c]) * g;
+                    if (a > m) m = a;
+                }
+            }
+            if (m > st->env) {
+                st->env = m;
+                st->hold = MXB_HOLD;
+            } else if (st->hold > 0) {
+                st->hold--;
+            } else {
+                st->env = fmaxf(st->env * p->rel, m);
+            }
+            lim = st->env > p->ceiling ? p->ceiling / st->env : 1.0f;
+        }
+        if (stats) {
+            if (lim < stats->minLim) stats->minLim = lim;
+            if (lim < 1.0f) stats->limited++;
+        }
+        for (uint32_t b = 0; b < abl->mNumberBuffers; b++) {
+            uint32_t ch = abl->mBuffers[b].mNumberChannels;
+            float *x = (float *)abl->mBuffers[b].mData;
+            for (uint32_t c = 0; c < ch; c++) x[i * ch + c] = x[i * ch + c] * g * lim;
+        }
+    }
+    st->g = target;
+    return true;
+}
+
+// Processes abl in place with gain ramping from st->g to target across the buffer, then the peak limiter (if p->limit).
+// Returns false (buffer untouched) if the layout is inconsistent or any sample is non-finite or |x| > 64.
+static __attribute__((unused)) bool mxBoostProcess(MXBoostState *st, AudioBufferList *abl, float target, const MXBoostParams *p) {
+    return mxBoostRun(st, abl, target, p, NULL);
+}
+
+#ifndef MX_BOOST_TEST
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <dispatch/dispatch.h>
+
+// AudioObjectID / AudioDeviceIOProc are not declared by the iOS 26.2 SDK's CoreAudio headers; same ABI as CoreAudio's.
+typedef uint32_t MXBAudioObjectID;
+typedef void *MXBIOProcID;
+typedef OSStatus (*MXBIOProc)(MXBAudioObjectID, const AudioTimeStamp *, const AudioBufferList *, const AudioTimeStamp *,
+                              AudioBufferList *, const AudioTimeStamp *, void *);
+typedef OSStatus (*MXBCreateFn)(MXBAudioObjectID, MXBIOProc, void *, MXBIOProcID *);
+
+typedef struct MXBRecord {
+    MXBIOProc origProc;
+    void *origClientData;
+    uint32_t deviceID;
+    MXBoostState state;
+    _Atomic uint32_t calls, failed, limited;
+    _Atomic uint32_t peakIn, peakOut, minLim; // float bits (non-negative floats order like their bits)
+} MXBRecord;
+
+static _Atomic uint32_t mxbActive;
+static _Atomic uint32_t mxbDebug;
+static _Atomic uint32_t mxbCeiling, mxbRel, mxbLimitOn; // limiter params as the RT side reads them (float bits; bool)
+static _Atomic uint32_t mxbRelMs, mxbCeilDB;            // the same settings in their own units, for the debug line
+static void *mxbOrigCreate;
+static bool mxbInstalled;
+static uintptr_t mxbTextLo, mxbTextHi;
+static NSMutableArray *mxbRecs;
+static NSObject *mxbLock;
+static dispatch_queue_t mxbQueue;
+static dispatch_source_t mxbTimer, mxbArmTimer;
+static bool mxbTimerOn;
+
+static __attribute__((unused)) float mxbLoadF(_Atomic uint32_t *a) {
+    uint32_t b = atomic_load_explicit(a, memory_order_relaxed);
+    float f;
+    memcpy(&f, &b, 4);
+    return f;
+}
+
+static __attribute__((unused)) void mxbStoreF(_Atomic uint32_t *a, float f) {
+    uint32_t b;
+    memcpy(&b, &f, 4);
+    atomic_store_explicit(a, b, memory_order_relaxed);
+}
+
+static __attribute__((unused)) void mxbMaxF(_Atomic uint32_t *a, float f) {
+    uint32_t nb, cur = atomic_load_explicit(a, memory_order_relaxed);
+    memcpy(&nb, &f, 4);
+    while (nb > cur && !atomic_compare_exchange_weak_explicit(a, &cur, nb, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+static __attribute__((unused)) void mxbMinF(_Atomic uint32_t *a, float f) {
+    uint32_t nb, cur = atomic_load_explicit(a, memory_order_relaxed);
+    memcpy(&nb, &f, 4);
+    while (nb < cur && !atomic_compare_exchange_weak_explicit(a, &cur, nb, memory_order_relaxed, memory_order_relaxed)) {}
+}
+
+static __attribute__((unused)) float mxbPeak(const AudioBufferList *abl) {
+    float p = 0;
+    for (uint32_t b = 0; b < abl->mNumberBuffers; b++) {
+        const float *x = (const float *)abl->mBuffers[b].mData;
+        uint32_t count = abl->mBuffers[b].mDataByteSize / sizeof(float);
+        for (uint32_t i = 0; i < count; i++) {
+            float v = fabsf(x[i]);
+            if (v > p) p = v;
+        }
+    }
+    return p;
+}
+
+// Real-time side: no locks, no ObjC, no allocation, no logging. Only relaxed atomics.
+static OSStatus mxbIOProc(MXBAudioObjectID dev, const AudioTimeStamp *now, const AudioBufferList *in, const AudioTimeStamp *inTime,
+                          AudioBufferList *out, const AudioTimeStamp *outTime, void *client) {
+    MXBRecord *rec = client;
+    OSStatus r = rec->origProc(dev, now, in, inTime, out, outTime, rec->origClientData);
+    if (!atomic_load_explicit(&mxbActive, memory_order_relaxed)) {
+        rec->state.primed = 0;
+        return r;
+    }
+    if (!out) return r;
+    bool dbg = atomic_load_explicit(&mxbDebug, memory_order_relaxed);
+    if (dbg) mxbMaxF(&rec->peakIn, mxbPeak(out));
+    MXBoostStats st = {1.0f, 0};
+    MXBoostParams prm = {mxbLoadF(&mxbCeiling), mxbLoadF(&mxbRel), atomic_load_explicit(&mxbLimitOn, memory_order_relaxed) != 0};
+    bool ok = mxBoostRun(&rec->state, out, 1.0f, &prm, dbg ? &st : NULL); // the mix is already at each session's level: limit only
+    if (dbg) {
+        atomic_fetch_add_explicit(&rec->calls, 1, memory_order_relaxed);
+        if (!ok) atomic_fetch_add_explicit(&rec->failed, 1, memory_order_relaxed);
+        else {
+            mxbMaxF(&rec->peakOut, mxbPeak(out));
+            mxbMinF(&rec->minLim, st.minLim);
+            if (st.limited) atomic_fetch_add_explicit(&rec->limited, st.limited, memory_order_relaxed);
+        }
+    }
+    return r;
+}
+
+// Caller check: AudioDeviceCreateIOProcID is only wrapped when AudioToolbox itself calls it (AQMEIO_HAL::SelectDevice).
+static __attribute__((unused)) uintptr_t mxbStrip(void *p) {
+#if __has_feature(ptrauth_calls)
+    return (uintptr_t)ptrauth_strip(p, ptrauth_key_return_address);
+#else
+    return (uintptr_t)p;
+#endif
+}
+
+static bool mxbFindAudioToolboxText(void) {
+    static const char suffix[] = "/AudioToolbox.framework/AudioToolbox";
+    for (uint32_t i = 0; i < _dyld_image_count(); i++) {
+        const char *n = _dyld_get_image_name(i);
+        size_t len = n ? strlen(n) : 0, sl = sizeof suffix - 1;
+        if (!n || len < sl || strcmp(n + len - sl, suffix) != 0) continue;
+        const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(i);
+        intptr_t slide = _dyld_get_image_vmaddr_slide(i);
+        const struct load_command *lc = (const struct load_command *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++) {
+            if (lc->cmd == LC_SEGMENT_64) {
+                const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+                if (strcmp(seg->segname, "__TEXT") == 0) {
+                    mxbTextLo = (uintptr_t)(seg->vmaddr + slide);
+                    mxbTextHi = mxbTextLo + seg->vmsize;
+                    return true;
+                }
+            }
+            lc = (const struct load_command *)((const char *)lc + lc->cmdsize);
+        }
+    }
+    return false;
+}
+
+// AudioObjectGetPropertyData and its address struct, declared here (the SDK's CoreAudio headers don't have them)
+typedef struct { uint32_t mSelector, mScope, mElement; } MXBPropAddress;
+typedef OSStatus (*MXBGetPropFn)(MXBAudioObjectID, const MXBPropAddress *, uint32_t, const void *, uint32_t *, void *);
+
+// A device's string property (UID 'uid ' or name 'lnam'), nil if it can't be read
+static NSString *mxbDeviceString(MXBAudioObjectID dev, uint32_t selector) {
+    static MXBGetPropFn get;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ get = (MXBGetPropFn)dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData"); });
+    if (!get) return nil;
+    MXBPropAddress a = {selector, 'glob', 0};
+    CFStringRef s = NULL;
+    uint32_t size = sizeof s;
+    if (get(dev, &a, 0, NULL, &size, &s) != 0 || !s) return nil;
+    return (__bridge_transfer NSString *)s;
+}
+
+// Only the media outputs are wrapped. Everything else (system, speech, haptics, call outputs) is left alone.
+static bool mxbIsMedia(NSString *uid) {
+    static NSSet *media;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        media = [NSSet setWithObjects:@"VirtualAudioDevice_Default", @"VirtualAudioDevice_Music", nil];
+    });
+    return uid && [media containsObject:uid];
+}
+
+static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *client, MXBIOProcID *outID) {
+    uintptr_t caller = mxbStrip(__builtin_return_address(0));
+    if (!proc || caller < mxbTextLo || caller >= mxbTextHi)
+        return ((MXBCreateFn)mxbOrigCreate)(dev, proc, client, outID);
+    NSString *uid = mxbDeviceString(dev, 'uid ');
+    NSString *name = mxbDeviceString(dev, 'lnam');
+    MXBRecord *rec = mxbIsMedia(uid) ? calloc(1, sizeof *rec) : NULL;
+    if (!rec) {
+        blog(@"BOOST skip dev=%u uid=%@ name=%@", dev, uid ?: @"?", name ?: @"?");
+        return ((MXBCreateFn)mxbOrigCreate)(dev, proc, client, outID);
+    }
+    rec->origProc = proc;
+    rec->origClientData = client;
+    rec->deviceID = dev;
+    mxbStoreF(&rec->minLim, 1.0f);
+    @synchronized (mxbLock) { [mxbRecs addObject:[NSValue valueWithPointer:rec]]; }
+    blog(@"BOOST wrap dev=%u kind=media uid=%@ name=%@", dev, uid, name ?: @"?");
+    return ((MXBCreateFn)mxbOrigCreate)(dev, mxbIOProc, rec, outID);
+}
+
+static dispatch_queue_t mxbQ(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ mxbQueue = dispatch_queue_create("mixer.audio.boost", DISPATCH_QUEUE_SERIAL); });
+    return mxbQueue;
+}
+
+static void mxbTick(void) {
+    NSArray *recs;
+    @synchronized (mxbLock) { recs = [mxbRecs copy]; }
+    bool active = atomic_load(&mxbActive);
+    bool limitOn = atomic_load(&mxbLimitOn) != 0;
+    for (NSValue *v in recs) {
+        MXBRecord *r = v.pointerValue;
+        uint32_t calls = atomic_exchange(&r->calls, 0), failed = atomic_exchange(&r->failed, 0);
+        uint32_t limited = atomic_exchange(&r->limited, 0);
+        float pin = mxbLoadF(&r->peakIn), pout = mxbLoadF(&r->peakOut), minLim = mxbLoadF(&r->minLim);
+        atomic_store(&r->peakIn, 0);
+        atomic_store(&r->peakOut, 0);
+        mxbStoreF(&r->minLim, 1.0f);
+        if (!calls) continue;
+        float gr = minLim < 1.0f ? -20.0f * log10f(minLim) : 0.0f;
+        blog(@"BOOST dev=%u calls=%u in=%.3f (%.1f dBFS) out=%.3f (%.1f dBFS) maxGR=%.1f dB limited=%u failed=%u active=%d lim=%s rel=%.0fms ceil=%.1fdB kind=media",
+             r->deviceID, calls, pin, 20.0f * log10f(pin), pout, 20.0f * log10f(pout), gr, limited, failed, active,
+             limitOn ? "on" : "off", mxbLoadF(&mxbRelMs), mxbLoadF(&mxbCeilDB));
+    }
+}
+
+static void mxbSetDebugTimer(bool on) {
+    if (on == mxbTimerOn) return;
+    if (!mxbTimer) {
+        mxbTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mxbQ());
+        dispatch_source_set_timer(mxbTimer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), 1 * NSEC_PER_SEC, 50 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(mxbTimer, ^{ mxbTick(); });
+    }
+    if (on) dispatch_resume(mxbTimer);
+    else dispatch_suspend(mxbTimer);
+    mxbTimerOn = on;
+}
+
+// Crash guard: boost.armed is written when boost turns on and removed 60 s after the latest activation.
+static void mxbArm(void) {
+    FILE *f = fopen(MIXDIR "boost.armed", "w");
+    if (f) {
+        fprintf(f, "%ld\n", (long)time(NULL));
+        fclose(f);
+    }
+    if (!mxbArmTimer) {
+        mxbArmTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mxbQ());
+        dispatch_source_set_event_handler(mxbArmTimer, ^{ unlink(MIXDIR "boost.armed"); });
+        dispatch_resume(mxbArmTimer);
+    }
+    dispatch_source_set_timer(mxbArmTimer, dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), DISPATCH_TIME_FOREVER, 1 * NSEC_PER_SEC);
+}
+
+// Called from mixCycle (not real-time): publishes activity, the limiter settings and the debug flag.
+static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs, float ceilingDB) {
+    MXBoostParams p = mxBoostMakeParams(limit, releaseMs, ceilingDB);
+    mxbStoreF(&mxbCeiling, p.ceiling);
+    mxbStoreF(&mxbRel, p.rel);
+    atomic_store(&mxbLimitOn, limit ? 1 : 0);
+    mxbStoreF(&mxbRelMs, releaseMs);
+    mxbStoreF(&mxbCeilDB, ceilingDB);
+    bool wasActive = atomic_exchange(&mxbActive, active ? 1 : 0);
+    if (active && !wasActive && mxbInstalled) mxbArm();
+    atomic_store(&mxbDebug, debug ? 1 : 0);
+    if (mxbInstalled) mxbSetDebugTimer(debug);
+}
+
+// Called from the MixerAudio ctor (iOS 17 path) before mixerStart().
+static void mxBoostInstall(void) {
+    mxbLock = [NSObject new];
+    mxbRecs = [NSMutableArray array];
+    mxBoostSetState(false, false, true, 80.0f, -1.0f); // defaults until the first mixer cycle publishes the prefs
+    if (access(MIXDIR "boost.off", F_OK) == 0) { blog(@"BOOST hook skipped: boost.off present"); return; }
+    if (access(MIXDIR "boost.armed", F_OK) == 0) {
+        FILE *f = fopen(MIXDIR "boost.off", "w");
+        if (f) fclose(f);
+        unlink(MIXDIR "boost.armed");
+        blog(@"BOOST guard tripped: boost.armed present at load (audiomxd died within 60 s of boost activation); wrote boost.off, hook not installed");
+        return;
+    }
+    void *fn = dlsym(RTLD_DEFAULT, "AudioDeviceCreateIOProcID");
+    if (!fn || !mxbFindAudioToolboxText()) { blog(@"BOOST hook not installed: AudioDeviceCreateIOProcID %s, AudioToolbox __TEXT %s", fn ? "found" : "missing", mxbTextHi ? "found" : "missing"); return; }
+    if (!mxHookBegin(MIXDIR "boost.installing")) { blog(@"BOOST hook skipped: audiomxd died installing it earlier this boot"); return; }
+    MSHookFunction(fn, (void *)mxbCreateIOProcID, &mxbOrigCreate); // from dlsym: already signed
+    mxHookEnd(MIXDIR "boost.installing");
+    mxbInstalled = mxbOrigCreate != NULL;
+    blog(@"BOOST AudioDeviceCreateIOProcID wrap %@ (AudioToolbox __TEXT 0x%lx-0x%lx)", mxbInstalled ? @"installed" : @"FAILED", (unsigned long)mxbTextLo, (unsigned long)mxbTextHi);
+}
+#endif // !MX_BOOST_TEST

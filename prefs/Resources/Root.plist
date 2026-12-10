@@ -256,6 +256,136 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
+			<string>Lets each app's volume and a master volume go above 100%, up to the maximum. Master Boost raises every app in the mixer. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting: Gentle recovers slowly and sounds smoother, Punchy is louder but can pump. A lower ceiling leaves more headroom for Bluetooth headphones. With the limiter off, boosted sound can distort.</string>
+			<key>label</key>
+			<string>Volume Boost</string>
+			<key>requiresiOS17</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>VolumeBoost</string>
+			<key>label</key>
+			<string>Volume Boost</string>
+			<key>requiresiOS17</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>200</integer>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>MaxBoost</string>
+			<key>label</key>
+			<string>Maximum Boost</string>
+			<key>requiresiOS17</key>
+			<true/>
+			<key>validTitles</key>
+			<array>
+				<string>150%</string>
+				<string>200%</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>150</integer>
+				<integer>200</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>Limiter</string>
+			<key>label</key>
+			<string>Limiter</string>
+			<key>requiresiOS17</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>1</integer>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>LimiterRelease</string>
+			<key>label</key>
+			<string>Limiter Release</string>
+			<key>requiresiOS17</key>
+			<true/>
+			<key>validTitles</key>
+			<array>
+				<string>Gentle</string>
+				<string>Normal</string>
+				<string>Punchy</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>1</integer>
+				<integer>2</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>10</integer>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>LimiterCeiling</string>
+			<key>label</key>
+			<string>Limiter Ceiling</string>
+			<key>requiresiOS17</key>
+			<true/>
+			<key>validTitles</key>
+			<array>
+				<string>-3 dB</string>
+				<string>-1 dB</string>
+				<string>-0.3 dB</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>30</integer>
+				<integer>10</integer>
+				<integer>3</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
 			<string>When a new sound starts while another plays, a button offers to pause the others. Auto-Solo pauses them on its own once the ring fills; with Tap to Mix, a tap keeps everything playing. Cooldown keeps it away from an app that played that recently, such as one paused and played again. Auto-Solo Apps pause the others right away, even with the button off. Long press the button to add an app to that list, or swipe it away.</string>
 			<key>label</key>
 			<string>Solo</string>

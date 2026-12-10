@@ -238,6 +238,13 @@ static void MSRegisterSelectedFirstListController(void) {
         _chosenRows = matching(@"dependsOn", @"MixMode");
         PSSpecifier *mode = matching(@"key", @"MixMode").firstObject;
         if (!(mode && [[self readPreferenceValue:mode] boolValue])) [specifiers removeObjectsInArray:_chosenRows];
+        BOOL ios17 = NO;
+        if (@available(iOS 17, *)) ios17 = YES;
+        if (!ios17) {
+            [specifiers removeObjectsInArray:[specifiers filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(PSSpecifier *specifier, NSDictionary *bindings) {
+                return [[specifier propertyForKey:@"requiresiOS17"] boolValue];
+            }]]];
+        }
         PSSpecifier *ccGroup = matching(@"id", @"ControlCenterGroup").firstObject;
         NSString *footer = MSPlayerModuleFooter();
         if (ccGroup && footer) [ccGroup setProperty:footer forKey:@"footerText"];

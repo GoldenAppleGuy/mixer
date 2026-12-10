@@ -559,6 +559,9 @@ static int my_should(void *in, void *victim, uint64_t flag) {
 #define SESFILE MIXDIR "sessions.plist"  // audiomxd writes: array of session dicts
 #define VOLNOTE "com.goldenappleguy.mixer.audio.volumes"
 #define SESNOTE "com.goldenappleguy.mixer.audio.sessions"
+#define BOOSTFILE MIXDIR "boost.plist"   // SpringBoard writes: { master: 1.0..2.0 }
+#define BOOSTDEBUG MIXDIR "boost.debug"  // exists = per-buffer boost stats in the log
+#import "Boost.h"
 
 static dispatch_source_t mixTimer; // static: releasing a resumed source cancels it
 static NSMapTable *duckSources; // weak session key -> strong MXDuckingSource
@@ -581,9 +584,10 @@ static id mixMakeSource(float volume) {
 
 static void mixApplySession(id s, float target) {
     @try {
+        target = fminf(fmaxf(target, 0.0f), 4.0f);
         id src;
         @synchronized(mixableLock()) { src = [duckSources objectForKey:s]; }
-        if (target < 0.999f) {
+        if (fabsf(target - 1.0f) >= 0.001f) {
             if (src) {
                 typedef void (*SetFloatFn)(id, SEL, float);
                 ((SetFloatFn)objc_msgSend)(src, @selector(setDuckVolume:), target);
@@ -607,6 +611,20 @@ static void mixApplySession(id s, float target) {
     } @catch (NSException *e) { blog(@"VOL exception %@ %@", e.name, e.reason); }
 }
 
+typedef struct { float master; BOOL limit; float releaseMs; float ceilingDB; NSSet *apps; } MXBoostSettings;
+static MXBoostSettings mixBoostSettings(void) {
+    NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:@(BOOSTFILE)];
+    NSNumber *m = b[@"master"], *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"];
+    NSArray *a = b[@"apps"];
+    MXBoostSettings s;
+    s.apps = [a isKindOfClass:NSArray.class] ? [NSSet setWithArray:a] : [NSSet set];
+    s.master = fminf(fmaxf([m isKindOfClass:NSNumber.class] ? m.floatValue : 1.0f, 1.0f), 2.0f);
+    s.limit = [l isKindOfClass:NSNumber.class] ? l.boolValue : YES;
+    s.releaseMs = fminf(fmaxf([r isKindOfClass:NSNumber.class] ? r.floatValue : 80.0f, 10.0f), 1000.0f);
+    s.ceilingDB = fminf(fmaxf([c isKindOfClass:NSNumber.class] ? c.floatValue : -1.0f, -6.0f), 0.0f);
+    return s;
+}
+
 static void mixCycle(void) {
     @autoreleasepool {
         if (!mixerAPI) return;
@@ -615,6 +633,14 @@ static void mixCycle(void) {
         id mgr = mixMgr();
         NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
         NSMutableArray *out = [NSMutableArray array];
+        MXBoostSettings bs = mixBoostSettings();
+        static NSSet *lastMasterApps;
+        if (!lastMasterApps || ![bs.apps isEqualToSet:lastMasterApps]) {
+            lastMasterApps = bs.apps;
+            blog(@"VOL master applies to: %@", [[bs.apps.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "]);
+        }
+        float master = off ? 1.0f : bs.master; // master boost multiplies the sessions of real apps (bs.apps)
+        BOOL anyBoost = NO;
         for (id s in sessions) {
             @try {
                 if (!isMedia(s)) continue;
@@ -623,14 +649,20 @@ static void mixCycle(void) {
                 // Mixer stores browser audio under the browser (Always Show uses the app's ID)
                 BOOL hosted = [d isEqualToString:@"com.apple.WebKit.GPU"] || isServiceDisplay(d);
                 NSNumber *v = hosted ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
-                float target = v ? v.floatValue : 1.0f;
+                float app = fminf(fmaxf(v ? v.floatValue : 1.0f, 0.0f), 4.0f);
+                // master boost only for real apps (SpringBoard's list): daemons and telephony keep their own level
+                BOOL boosted = [bs.apps containsObject:hosted ? effectiveID(s) : d] || (hosted && [bs.apps containsObject:d]);
+                float target = boosted ? fminf(fmaxf(app * master, 0.0f), 4.0f) : app;
+                // without the output stage (boost.off, or the hook didn't go in) nothing can limit: stay at 100%
+                if (!mxbInstalled) target = fminf(target, 1.0f);
                 if (!off) mixApplySession(s, target);
-                BOOL ducked;
-                @synchronized(mixableLock()) { ducked = [duckSources objectForKey:s] != nil; }
+                if (!off && target > 1.001f) anyBoost = YES;
                 int pid = sessionRealPID(s);
+                // the row shows the app's own level, not the product with master boost (which can be exactly
+                // 100%, with no duck at all: 50% x 200%)
                 NSMutableDictionary *row = [@{@"displayID": d, @"name": [s clientName] ?: @"",
                                  @"pid": @(pid), @"playing": @([s isPlaying] ? 1 : 0),
-                                 @"category": [s audioCategory] ?: @"", @"volume": @(ducked ? target : 1.0f)} mutableCopy];
+                                 @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : app)} mutableCopy];
                 // The app's OWN interruption style (bypassing MixerAudio's restyle): 1/4/8 interrupt others,
                 // anything else (0x10 mix, 0x20 duck) means the app itself asked to play alongside others.
                 // Mixer uses this to keep such sessions (Discord sounds, muted video) out of solo/pin.
@@ -703,6 +735,8 @@ static void mixCycle(void) {
             }
             blog(@"VOL mixer off, ducks released");
         }
+        // the output stage only limits: the sessions are already at their levels. With the limiter off it does nothing.
+        mxBoostSetState(anyBoost && bs.limit, access(BOOSTDEBUG, F_OK) == 0, bs.limit, bs.releaseMs, bs.ceilingDB);
         mixerWasOff = off;
         lastVolumes = vols;
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
@@ -751,11 +785,16 @@ static void mixerStart(void) {
         void *fn = mxFindShouldInterrupt(&im);
         free((void *)im.starts);
         if (!fn) { blog(@"build %s: CMSUtility_ShouldInterrupt not found", build); return; }
-        MSHookFunction(mxSign(fn), (void *)my_should, (void **)&orig_should);
+        mkdir(MIXDIR, 0777); // for the hook guards
+        if (mxHookBegin(MIXDIR "should.installing")) {
+            MSHookFunction(mxSign(fn), (void *)my_should, (void **)&orig_should);
+            mxHookEnd(MIXDIR "should.installing");
+        } else blog(@"build %s: hook skipped: audiomxd died installing it earlier this boot", build);
         Class c = objc_getClass("MXCoreSession");
         if (c && [c instancesRespondToSelector:@selector(mixesWithEveryone)] && [c instancesRespondToSelector:@selector(hostProcessAttribution)])
             %init(Web, MXCoreSession = c);
         else blog(@"MXCoreSession methods missing");
+        mxBoostInstall();
         mixerStart();
         blog(@"loaded in %s, build %s, hook %@", getprogname(), build, orig_should ? @"installed" : @"FAILED");
     }
