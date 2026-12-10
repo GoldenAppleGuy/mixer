@@ -388,34 +388,55 @@ static void refreshNPInfo(void) {
 - (id)valueForProperty:(NSString *)property;
 @end
 static id msSystemPlayer;
+static int msRunningPID(NSString *bundle);
+// The player's getters wait for Music to answer, and iOS starts a closed Music to do it. Starting an app needs
+// SpringBoard's main thread, so asking from that thread froze SpringBoard until the launch watchdog gave up
+// (stopping Music from the mixer did it). So: ask only while Music is running, and never on the main thread.
 static void msMusicRead(NSString *why) {
-    @try {
-        id p = msSystemPlayer;
-        if (!p) return;
-        id item = [p performSelector:@selector(nowPlayingItem)];
-        if (!item || ![item respondsToSelector:@selector(valueForProperty:)]) return;
-        NSString *title = [item valueForProperty:@"title"];
-        NSString *artist = [item valueForProperty:@"artist"];
-        NSNumber *duration = [item valueForProperty:@"playbackDuration"];
-        if (![title isKindOfClass:NSString.class] || !title.length) return;
-        double elapsed = ((double (*)(id, SEL))objc_msgSend)(p, @selector(currentPlaybackTime));
-        NSInteger state = ((NSInteger (*)(id, SEL))objc_msgSend)(p, @selector(playbackState)); // 1 playing
-        if (!npMetaByBundle) npMetaByBundle = [NSMutableDictionary dictionary];
-        NSDictionary *meta = @{@"title": title, @"artist": [artist isKindOfClass:NSString.class] ? artist : @""};
-        if (![npMetaByBundle[@"com.apple.Music"] isEqualToDictionary:meta]) {
-            npMetaByBundle[@"com.apple.Music"] = meta;
-            [npArtByBundle removeObjectForKey:@"com.apple.Music"]; // the old song's cover; MediaRemote refills it
-            mslog(@"MUSIC %@: %@ — %@", why, title, meta[@"artist"]);
+    static dispatch_queue_t q;
+    static BOOL reading, again; // main thread
+    id p = msSystemPlayer;
+    if (!p || msRunningPID(@"com.apple.Music") <= 0) return;
+    if (reading) { again = YES; return; }
+    reading = YES;
+    if (!q) q = dispatch_queue_create("com.goldenappleguy.mixer.music", DISPATCH_QUEUE_SERIAL);
+    dispatch_async(q, ^{
+        NSString *title = nil, *artist = nil;
+        NSNumber *duration = nil;
+        double elapsed = 0;
+        NSInteger state = 0;
+        @try {
+            id item = [p performSelector:@selector(nowPlayingItem)];
+            if ([item respondsToSelector:@selector(valueForProperty:)]) {
+                title = [item valueForProperty:@"title"];
+                artist = [item valueForProperty:@"artist"];
+                duration = [item valueForProperty:@"playbackDuration"];
+                elapsed = ((double (*)(id, SEL))objc_msgSend)(p, @selector(currentPlaybackTime));
+                state = ((NSInteger (*)(id, SEL))objc_msgSend)(p, @selector(playbackState)); // 1 playing
+            }
+        } @catch (NSException *e) {
+            mslog(@"MUSIC read exception %@", e.name);
         }
-        if ([duration isKindOfClass:NSNumber.class] && duration.doubleValue > 0 && isfinite(elapsed)) {
-            if (!npProgByBundle) npProgByBundle = [NSMutableDictionary dictionary];
-            npProgByBundle[@"com.apple.Music"] = @{@"elapsed": @(MAX(0, elapsed)), @"duration": duration,
-                                                   @"at": @(NSDate.date.timeIntervalSince1970), @"rate": @(state == 1 ? 1 : 0)};
-        }
-        if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
-    } @catch (NSException *e) {
-        mslog(@"MUSIC read exception %@", e.name);
-    }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            reading = NO;
+            if ([title isKindOfClass:NSString.class] && title.length) {
+                if (!npMetaByBundle) npMetaByBundle = [NSMutableDictionary dictionary];
+                NSDictionary *meta = @{@"title": title, @"artist": [artist isKindOfClass:NSString.class] ? artist : @""};
+                if (![npMetaByBundle[@"com.apple.Music"] isEqualToDictionary:meta]) {
+                    npMetaByBundle[@"com.apple.Music"] = meta;
+                    [npArtByBundle removeObjectForKey:@"com.apple.Music"]; // the old song's cover; MediaRemote refills it
+                    mslog(@"MUSIC %@: %@ — %@", why, title, meta[@"artist"]);
+                }
+                if ([duration isKindOfClass:NSNumber.class] && duration.doubleValue > 0 && isfinite(elapsed)) {
+                    if (!npProgByBundle) npProgByBundle = [NSMutableDictionary dictionary];
+                    npProgByBundle[@"com.apple.Music"] = @{@"elapsed": @(MAX(0, elapsed)), @"duration": duration,
+                                                           @"at": @(NSDate.date.timeIntervalSince1970), @"rate": @(state == 1 ? 1 : 0)};
+                }
+                if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
+            }
+            if (again) { again = NO; msMusicRead(@"state"); }
+        });
+    });
 }
 static void msMusicWatchStart(void) {
     static BOOL tried;
