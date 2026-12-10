@@ -213,6 +213,7 @@ static void applyVolume(id s, float target, BOOL playing, BOOL force) {
     BOOL wasPlaying = [[duckedPlaying objectForKey:s] boolValue];
     if (fabsf(target - 1.0f) >= 0.005f) { // below 100% quieter, above it boosted
         if (target < 0) target = 0;
+        [duckedPlaying setObject:@(playing) forKey:s]; // also when nothing is sent, or a resume after a pause goes unseen
         if (had && fabsf(had.floatValue - target) < 0.005f && !force && !(playing && !wasPlaying)) return;
         float fade = had ? 0.1f : 0.15f;
         CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &target);

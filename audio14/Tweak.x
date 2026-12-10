@@ -189,6 +189,7 @@ static void applyVolume(void *s, NSValue *key, float target, BOOL playing, BOOL 
     if (fabsf(target - 1.0f) >= 0.005f) { // below 100% quieter, above it boosted
         if (target < 0) target = 0;
         BOOL changed = !had || fabsf(had.floatValue - target) >= 0.005f || (playing && !wasPlaying);
+        duckedPlaying[key] = @(playing); // also when nothing is sent, or a resume after a pause goes unseen
         if (!changed && !force) return;
         float fade = had ? 0.1f : 0.15f;
         CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &target);
