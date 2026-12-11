@@ -53,6 +53,9 @@ static Boolean (*pSendCommandToApp)(unsigned int cmd, CFDictionaryRef options, v
 typedef void (^MRAnyBlock)(id x);
 static void (*pSetOverriddenNowPlayingApplication)(NSString *bundleID);
 static NSString *overriddenBundle;
+// the app Mixer sent to an AirPlay device: it stays Now Playing while there, because the device shows (and its remote
+// controls) the phone's Now Playing app
+static NSString *msTVApp;
 static Boolean (*pSendCommandToPlayerWithResult)(unsigned int cmd, NSDictionary *opts, id path, unsigned long appOptions, dispatch_queue_t queue, MRResultBlock block);
 static Boolean (*pSendCommandToPlayer)(unsigned int cmd, NSDictionary *opts, id path, unsigned long appOptions, dispatch_queue_t queue, void (^block)(unsigned int err, id statuses));
 static Boolean msSendCommandToPlayerOld(unsigned int cmd, NSDictionary *opts, id path, unsigned long appOptions, dispatch_queue_t queue, MRResultBlock block) {
@@ -553,6 +556,7 @@ static uint64_t appState(NSString *bundle) {
 static void applyOverride(NSString *bundle) {
     if (!pSetOverriddenNowPlayingApplication) return;
     if (bundle && access(OVERRIDEOFF, F_OK) == 0) bundle = nil;
+    if (msTVApp) bundle = msTVApp;
     if ((bundle == overriddenBundle) || [bundle isEqualToString:overriddenBundle]) return;
     @try {
         // an app playing through Apple's MediaPlayer service is Now Playing as the service
@@ -1002,6 +1006,7 @@ static void msPublishPlaying(NSSet *now) {
     }
 }
 
+static void msAirPlayTick(void);
 static void soloEvaluate(void) {
     if (msOff()) return;
     NSArray *sessions = msLoadSessions();
@@ -1032,6 +1037,7 @@ static void soloEvaluate(void) {
     }
     NSMutableSet *now = [NSMutableSet setWithArray:playing.allKeys];
     msPublishPlaying(now);
+    msAirPlayTick(); // the app on an AirPlay device stays Now Playing; Mixer's AirPlay mode ends when AirPlay is picked away
     if (!soloPlayingBefore) soloPlayingBefore = [NSMutableSet set];
     if (!soloLastPlayingAt) soloLastPlayingAt = [NSMutableDictionary dictionary];
     NSTimeInterval nowT = NSDate.date.timeIntervalSince1970;
@@ -1850,11 +1856,44 @@ static NSString *msAirPlaySymbol(NSString *name) {
 }
 static NSDictionary *msOutputs(void) { return [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] ?: @{}; }
 static BOOL msMediaLocal(void) { return [msOutputs()[@"__media"] isEqual:@"local"]; }
+static void applyOverride(NSString *bundle);
+static NSSet *msPlayingBundles(void);
+// is the phone's media on an AirPlay device? MediaPlayer's picked route when it knows one (the volume label can
+// blank out for a moment), else the label
+static int msMediaOnAirPlay(void) { // 1 yes, 0 no, -1 unknown
+    MPAVRoute *r = [msRouting() pickedRoute];
+    if (r) return r.isAirPlayRoute ? 1 : 0;
+    return msRouteIsAirPlay() ? 1 : -1;
+}
+// The app on the AirPlay device stays Now Playing: the device shows the phone's Now Playing app and its remote
+// controls it. On the device: in Mixer's mode the playing "airplay" apps, otherwise the playing apps with no rule.
+static void msUpdateTVApp(NSDictionary *d) {
+    NSString *tv = nil;
+    if (msMediaOnAirPlay() == 1) {
+        BOOL mode = [d[@"__media"] isEqual:@"local"];
+        NSMutableArray *on = [NSMutableArray array];
+        for (NSString *b in msPlayingBundles()) {
+            id rule = d[b];
+            if (mode ? [rule isEqual:@"airplay"] : rule == nil) [on addObject:b];
+        }
+        tv = msTVApp && [on containsObject:msTVApp] ? msTVApp : [on sortedArrayUsingSelector:@selector(compare:)].firstObject;
+    }
+    if ((tv == msTVApp) || [tv isEqualToString:msTVApp]) return;
+    BOOL had = msTVApp != nil;
+    msTVApp = [tv copy];
+    mslog(@"OUTPUT Now Playing kept on %@ (AirPlay)", tv ?: @"nothing");
+    if (tv) applyOverride(tv);
+    else if (had) applyOverride(nil); // Mixer's usual Now Playing rules take over again
+}
 static void msEditOutputs(void (^edit)(NSMutableDictionary *d)) {
     NSMutableDictionary *d = [msOutputs() mutableCopy];
     edit(d);
     [d writeToFile:@MSOUTFILE atomically:YES];
     notify_post(MSOUTNOTE);
+    msUpdateTVApp(d);
+    // the route switch that follows takes a moment (and apps restart their audio): look again after it settles
+    for (double t = 1.5; t <= 6; t *= 2)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ msUpdateTVApp(msOutputs()); });
     [NSNotificationCenter.defaultCenter postNotificationName:MSAppOutputsChanged object:nil];
 }
 static BOOL msAnyAirPlayApp(NSDictionary *d) { for (NSString *k in d) if ([d[k] isEqual:@"airplay"]) return YES; return NO; }
@@ -1895,12 +1934,17 @@ static void msLeaveAirPlay(NSString *app, NSString *rule) {
 }
 // Mixer's mode is stale once the phone's media is no longer on AirPlay (picked away in Control Center)
 static void msCheckAirPlayMode(void) {
-    if (!msMediaLocal() || msRouteIsAirPlay()) return;
+    if (!msMediaLocal() || msMediaOnAirPlay() != 0) return;
     msEditOutputs(^(NSMutableDictionary *d) {
         [d removeObjectForKey:@"__media"];
         for (NSString *k in d.allKeys) if ([d[k] isEqual:@"airplay"]) [d removeObjectForKey:k];
     });
     mslog(@"OUTPUT AirPlay mode cleared (media route changed)");
+}
+static void msAirPlayTick(void) {
+    if (!msMultiOutput()) return;
+    msCheckAirPlayMode();
+    msUpdateTVApp(msOutputs());
 }
 static NSString *msPortSymbol(AVAudioSessionPortDescription *o) {
     NSString *n = o.portName.lowercaseString ?: @"";
@@ -3973,6 +4017,7 @@ static void resolveMediaRemote(void) {
     pSetElapsedTime = (typeof(pSetElapsedTime))dlsym(h, "MRMediaRemoteSetElapsedTime");
     pSendCommandToApp = (typeof(pSendCommandToApp))dlsym(h, "MRMediaRemoteSendCommandToApp");
     pSetOverriddenNowPlayingApplication = (typeof(pSetOverriddenNowPlayingApplication))dlsym(h, "MRMediaRemoteSetOverriddenNowPlayingApplication");
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ msUpdateTVApp(msOutputs()); });
     NSString *__unsafe_unretained *name = (NSString *__unsafe_unretained *)dlsym(h, "kMRMediaRemoteActivePlayerPathsDidChange");
     NSString *__unsafe_unretained *npinfo = (NSString *__unsafe_unretained *)dlsym(h, "kMRMediaRemoteNowPlayingInfoDidChangeNotification");
     if (npinfo && *npinfo) nowPlayingInfoNotificationName = *npinfo;
