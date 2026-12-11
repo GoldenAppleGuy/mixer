@@ -95,7 +95,7 @@ static void mxoLoad(BOOL moveLive) {
     if (!moveLive || !changed.count) return;
     if (!mxoUpdate) { blog(@"OUTPUTS live move unavailable: takes effect when the app restarts its audio"); return; }
     id mgr = mixMgr();
-    NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
+    NSArray *sessions = mgr ? [mgr copyMXCoreSessionList] : nil;
     for (id s in sessions) {
         @try {
             NSString *d = [s displayID];
@@ -121,19 +121,21 @@ static void mxoLoad(BOOL moveLive) {
 // Called from the ctor with MediaExperience's image (before its function starts are freed).
 #define SPKVOL "com.goldenappleguy.mixer.speaker.volume"   // state: volume 0-1000, plus 1 (0 = never set = full)
 #define SPKACTIVE "com.goldenappleguy.mixer.speaker.active" // state: 1 while the speaker output carries audio
-// The iPhone Speaker output also carries alarms, ringtones and alerts while the phone plays elsewhere: while one of
-// those plays, the speaker's own volume steps aside (full level) so a low setting can't hide an alarm.
+// The iPhone Speaker output also carries alarms and ringtones while the phone plays elsewhere: while one of those
+// plays, the speaker's own volume steps aside (full level) so a low setting can't hide an alarm.
 static float mxoSpkUser = 1.0f; // the slider's level as gain (queue q)
 static BOOL mxoAlertOn;
 static BOOL mxoAlertPlaying(void) {
     id mgr = mixMgr();
-    NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
+    NSArray *sessions = mgr ? [mgr copyMXCoreSessionList] : nil;
     for (id s in sessions) {
         @try {
             if (![s isPlaying]) continue;
             NSString *c = [s audioCategory];
             if (![c isKindOfClass:NSString.class]) continue;
-            if ([c containsString:@"Alarm"] || [c containsString:@"Ringtone"] || [c containsString:@"Alert"] || [c containsString:@"PhoneCall"]) return YES;
+            // only what must be heard: alarms, ringtones, emergency alerts. Not notification sounds or calls, which
+            // would turn an app playing on the speaker up to full while they play.
+            if ([c containsString:@"Alarm"] || [c containsString:@"Ringtone"] || [c containsString:@"EmergencyAlert"]) return YES;
         } @catch (NSException *e) {}
     }
     return NO;
@@ -146,6 +148,15 @@ static void mxoReadVolume(int token) {
     float g = v / 1000.0f;
     mxoSpkUser = g * g; // slider position to loudness: square curve, like a fader
     mxoApplySpeakerGain();
+}
+// Battery: the speaker is looked at once a second only while it plays. Idle, every 30 s (with a wide leeway), and
+// a session starting or stopping (mixCycle) asks for a look shortly after (mxoKick).
+static dispatch_source_t mxoTimer;
+static dispatch_queue_t mxoQ;
+static void mxoSetTickRate(BOOL active) {
+    if (!mxoTimer) return;
+    uint64_t every = active ? NSEC_PER_SEC : 30 * NSEC_PER_SEC;
+    dispatch_source_set_timer(mxoTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)every), every, active ? NSEC_PER_SEC / 4 : 10 * NSEC_PER_SEC);
 }
 static void mxoSpeakerTick(void) {
     static uint64_t last;
@@ -161,9 +172,16 @@ static void mxoSpeakerTick(void) {
     }
     if (active == lastActive) return;
     lastActive = active;
+    mxoSetTickRate(active);
     if (!tok) notify_register_check(SPKACTIVE, &tok);
     notify_set_state(tok, active);
     notify_post(SPKACTIVE);
+}
+static void mxoKick(void) {
+    if (!mxoQ) return;
+    // frames start a moment after the session does: look twice
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), mxoQ, ^{ @autoreleasepool { mxoSpeakerTick(); } });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), mxoQ, ^{ @autoreleasepool { mxoSpeakerTick(); } });
 }
 static void mxOutputsInstall(const MXImage *im) {
     static dispatch_queue_t q;
@@ -175,11 +193,11 @@ static void mxOutputsInstall(const MXImage *im) {
     notify_register_check(SPKVOL, &chk);
     notify_get_state(chk, &v0);
     if (v0) dispatch_sync(q, ^{ mxoReadVolume(chk); });
-    static dispatch_source_t timer; // static: releasing a resumed source cancels it
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);
-    dispatch_source_set_event_handler(timer, ^{ mxoSpeakerTick(); });
-    dispatch_resume(timer);
+    mxoQ = q;
+    mxoTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q); // static: releasing a resumed source cancels it
+    mxoSetTickRate(NO);
+    dispatch_source_set_event_handler(mxoTimer, ^{ @autoreleasepool { mxoSpeakerTick(); } });
+    dispatch_resume(mxoTimer);
     unlink(OUTREADY);
     if (access(MIXDIR "outputs.off", F_OK) == 0) { blog(@"OUTPUTS off (outputs.off)"); return; }
     Class c = objc_getClass("MXCoreSession");

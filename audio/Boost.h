@@ -186,7 +186,8 @@ static void mxbSpeakerGain(MXBRecord *rec, AudioBufferList *out) {
     float t;
     memcpy(&t, &bits, 4);
     float from = rec->spkCur;
-    if (t == 1.0f && from == 1.0f) return;
+    if (t == 1.0f && from == 1.0f) return; // the usual case: no sample is touched or even read
+    if (!mxBoostSamplesOK(out)) return;
     for (uint32_t b = 0; b < out->mNumberBuffers; b++) {
         uint32_t ch = out->mBuffers[b].mNumberChannels;
         float *x = (float *)out->mBuffers[b].mData;
@@ -259,7 +260,7 @@ static OSStatus mxbIOProc(MXBAudioObjectID dev, const AudioTimeStamp *now, const
                           AudioBufferList *out, const AudioTimeStamp *outTime, void *client) {
     MXBRecord *rec = client;
     OSStatus r = rec->origProc(dev, now, in, inTime, out, outTime, rec->origClientData);
-    if (rec->speaker && out && mxBoostSamplesOK(out)) mxbSpeakerGain(rec, out); // before the limiter: it sees the real level
+    if (rec->speaker && out) mxbSpeakerGain(rec, out); // before the limiter: it sees the real level
     if (!atomic_load_explicit(&mxbActive, memory_order_relaxed)) {
         rec->state.primed = 0;
         if (out && atomic_load_explicit(&mxbDebug, memory_order_relaxed) && mxBoostSamplesOK(out)) {

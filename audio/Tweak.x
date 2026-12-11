@@ -37,6 +37,8 @@
 - (BOOL)isSharePlayCallSession;
 - (NSArray *)hostProcessAttribution;
 - (id)getCoreSession;
+// a "copy" method: declared, so ARC releases what it returns (called through a cast objc_msgSend it leaked every list)
+- (NSArray *)copyMXCoreSessionList;
 @end
 
 static void blog(NSString *fmt, ...) {
@@ -611,13 +613,14 @@ static void mixApplySession(id s, float target) {
     } @catch (NSException *e) { blog(@"VOL exception %@ %@", e.name, e.reason); }
 }
 
+static void mxoKick(void); // Outputs.h: a session started or stopped, look at the speaker output soon
 static void mixCycle(void) {
     @autoreleasepool {
         if (!mixerAPI) return;
         BOOL off = access(MIXOFF, F_OK) == 0 || access(OFF, F_OK) == 0;
         NSDictionary *vols = off ? nil : [NSDictionary dictionaryWithContentsOfFile:@(VOLFILE)];
         id mgr = mixMgr();
-        NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
+        NSArray *sessions = mgr ? [mgr copyMXCoreSessionList] : nil;
         NSMutableArray *out = [NSMutableArray array];
         MXBoostSettings bs = mxBoostSettings(@(BOOSTFILE));
         BOOL anyBoost = NO;
@@ -721,6 +724,7 @@ static void mixCycle(void) {
             lastSessionsData = data;
             [data writeToFile:@(SESFILE) atomically:YES];
             notify_post(SESNOTE);
+            mxoKick(); // the session list changed (one started or stopped): look at the speaker output
         }
     }
 }

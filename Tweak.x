@@ -20,6 +20,7 @@
 #define LOGPATH STATEDIR "/mixer.log"
 #define OFFPATH STATEDIR "/all.off"
 #define OVERRIDEOFF STATEDIR "/override.off" // exists = don't ask iOS to treat the swiped-to app as Now Playing
+#define AUDIOHEALOFF STATEDIR "/audioheal.off" // exists = never restart the audio daemon by itself (a tap in the mixer still can)
 #define WEBPAGESOFF STATEDIR "/webpages.off" // exists = web audio gets no page of its own (only the Now Playing page)
 #define REALSTATEOFF STATEDIR "/realstate.off" // exists = show what MediaRemote says instead of the app's own state
 #define DIRECTOFF STATEDIR "/direct.off" // exists = let Apple send presses for swiped-to pages
@@ -381,6 +382,19 @@ static void msRefreshWebInfo(NSDictionary *item) {
         });
     });
 }
+// When each browser's web audio last played (any thread). A paused browser keeps its page for a while: its audio
+// session can't always be tied back to the browser once it stops (iOS 17.0 leaves the host attribution empty).
+static NSMutableDictionary *msWebPlayedAt;
+static void msWebPlayed(NSString *b) {
+    if (!b.length) return;
+    @synchronized([NSProcessInfo processInfo]) {
+        if (!msWebPlayedAt) msWebPlayedAt = [NSMutableDictionary dictionary];
+        msWebPlayedAt[b] = @(NSDate.date.timeIntervalSince1970);
+    }
+}
+static BOOL msWebPlayedRecently(NSString *b) {
+    @synchronized([NSProcessInfo processInfo]) { return NSDate.date.timeIntervalSince1970 - [msWebPlayedAt[b] doubleValue] < 30 * 60; }
+}
 static BOOL msIsWebPage(NSString *b) {
     for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) return [item[@"web"] boolValue];
     return NO;
@@ -398,36 +412,15 @@ static void refreshNPInfo(void) {
                     if (inf) npInfoCache = inf;
                     if (!npMetaByBundle) npMetaByBundle = [NSMutableDictionary dictionary];
                     NSString *title = inf[@"title"] ?: inf[@"kMRMediaRemoteNowPlayingInfoTitle"];
-                    NSString *artist = inf[@"artist"] ?: inf[@"kMRMediaRemoteNowPlayingInfoArtist"];
                     if (pidBefore == pidAfter) npOwnerPID = pidAfter;
                     if (pidBefore != pidAfter) {
                         mslog(@"NP meta skipped: Now Playing moved during fetch (%d -> %d)", pidBefore, pidAfter);
                     } else if (pidBefore > 0 && title.length) {
                         NSString *b = bundleForNPPID(pidBefore);
-                        NSDictionary *meta = @{@"title": title, @"artist": artist ?: @""};
                         if (!b) {
                             static int lastUnknown;
                             if (lastUnknown != pidBefore) { lastUnknown = pidBefore; mslog(@"NP meta: no app for pid %d", pidBefore); }
-                        } else {
-                            NSNumber *el = inf[@"kMRMediaRemoteNowPlayingInfoElapsedTime"], *du = inf[@"kMRMediaRemoteNowPlayingInfoDuration"];
-                            NSNumber *rt = inf[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
-                            NSDate *ts = inf[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
-                            if ([du isKindOfClass:NSNumber.class] && du.doubleValue > 0) {
-                                if (!npProgByBundle) npProgByBundle = [NSMutableDictionary dictionary];
-                                npProgByBundle[b] = @{@"elapsed": [el isKindOfClass:NSNumber.class] ? el : @0, @"duration": du,
-                                                      @"at": @([ts isKindOfClass:NSDate.class] ? ts.timeIntervalSince1970 : NSDate.date.timeIntervalSince1970),
-                                                      @"rate": [rt isKindOfClass:NSNumber.class] ? rt : @0};
-                            }
-                            NSData *art = inf[@"kMRMediaRemoteNowPlayingInfoArtworkData"] ?: inf[@"artworkData"];
-                            if ([art isKindOfClass:NSData.class] && art.length) {
-                                if (!npArtByBundle) npArtByBundle = [NSMutableDictionary dictionary];
-                                npArtByBundle[b] = art;
-                            }
-                        }
-                        if (b && ![npMetaByBundle[b] isEqualToDictionary:meta]) {
-                            npMetaByBundle[b] = meta;
-                            mslog(@"NP meta %@ (pid %d): %@ — %@", b, pidBefore, title, artist ?: @"");
-                        }
+                        } else msFileNPInfo(b, inf, [NSString stringWithFormat:@"pid %d", pidBefore]);
                     }
                     if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
                 });
@@ -611,7 +604,9 @@ static uint64_t appState(NSString *bundle) {
 static BOOL msIsWebPage(NSString *b);
 static void applyOverride(NSString *bundle) {
     if (!pSetOverriddenNowPlayingApplication) return;
-    if (bundle && msIsWebPage(bundle)) return; // its commands go to its own WebKit player
+    // a browser page needs no override (its commands go to its own WebKit player): the last app's is cleared, so it
+    // doesn't stay Now Playing behind the browser's page
+    if (bundle && msIsWebPage(bundle)) bundle = nil;
     if (bundle && access(OVERRIDEOFF, F_OK) == 0) bundle = nil;
     if ((bundle == overriddenBundle) || [bundle isEqualToString:overriddenBundle]) return;
     @try {
@@ -1076,6 +1071,7 @@ static void soloEvaluate(void) {
             if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
                 NSString *host = webkitParentByPID[@(pid)] ?: s[@"host"];
                 if ([host isKindOfClass:NSString.class] && host.length && ([s[@"playing"] boolValue] || !sp[host])) sp[host] = @([s[@"playing"] boolValue]);
+                if ([host isKindOfClass:NSString.class] && [s[@"playing"] boolValue]) msWebPlayed(host);
             }
         }
         sessionPlaying = [sp copy];
@@ -1314,6 +1310,8 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
         // ...but only with something to show: playing now, or MediaRemote reported a title for it.
         // An idle player session alone (YouTube/Plexamp opened, nothing played) would be an empty page.
         if (st == 0 && [livePlayers containsObject:b] && ([playingPlayers containsObject:b] || npMetaByBundle[b])) continue;
+        // a paused browser page (with a title) stays for a while after it last played
+        if ([sorted[i][@"web"] boolValue] && npMetaByBundle[b] && msWebPlayedRecently(b)) continue;
         // no session list at all means MixerAudio isn't running (iOS 14/15 have no audiomxd for it):
         // there's nothing to judge by, so keep what MediaRemote lists instead of dropping every other app
         if (!liveSessions) continue;
@@ -1322,20 +1320,22 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
     }
     NSDictionary *nowItem = nil;
     for (NSDictionary *item in sorted) if ([item[@"pid"] intValue] == nowPID) { nowItem = item; break; }
-    if (!nowItem && nowPID > 0) // web audio Now Playing: the pid may be the browser's (main thread: SpringBoard's app list)
-        for (NSDictionary *item in sorted) {
-            if (![item[@"web"] boolValue]) continue;
-            __block int bp = 0;
-            NSString *wb = item[@"bundleID"];
-            if (NSThread.isMainThread) bp = msRunningPID(wb);
-            else dispatch_sync(dispatch_get_main_queue(), ^{ bp = msRunningPID(wb); });
-            if (bp == nowPID) { nowItem = item; break; }
-        }
+    NSDictionary *nowItemFound = nowItem;
     if (nowItem) {
         [sorted removeObject:nowItem];
         [sorted insertObject:nowItem atIndex:0];
     }
     dispatch_async(dispatch_get_main_queue(), ^{
+        NSDictionary *nowItem = nowItemFound;
+        // web audio Now Playing: the pid may be the browser's own (SpringBoard's app list: main thread only)
+        if (!nowItem && nowPID > 0)
+            for (NSDictionary *item in sorted)
+                if ([item[@"web"] boolValue] && msRunningPID(item[@"bundleID"]) == nowPID) {
+                    nowItem = item;
+                    [sorted removeObject:item];
+                    [sorted insertObject:item atIndex:0];
+                    break;
+                }
         // MediaRemote can name the Now Playing pid before its client list has the client (a player service
         // starting up). Look again shortly, a few times, so the page doesn't wait for Control Center to open.
         static int retryPID, retries;
@@ -1866,8 +1866,10 @@ static void msRestoreSpeakerVolume(void) {
 }
 // ---- audio self-heal. Mixer's audio part loads when the audio daemon starts. If the daemon restarted while tweaks were
 // off (safe mode), it runs without it until it restarts again: no mixing, no per-app volume. The audio part publishes
-// its daemon's pid; when the running daemon isn't that one on two checks in a row, SpringBoard (same user) stops it
-// once and iOS starts it again, with Mixer. Never while audio plays; at most once per daemon and twice per SpringBoard.
+// its daemon's pid. Safe mode ends with a respring, so SpringBoard looks right after it starts (a few times in the first
+// minutes) and, when the running daemon isn't Mixer's, stops it once: iOS starts it again, with Mixer. Never during a
+// call or while audio plays. Later, opening Control Center looks again (no timer runs): then the mixer only shows a
+// note, and a tap on it restarts the audio. Switch audioheal.off: never by itself.
 #define MSAUDIOPID "com.goldenappleguy.mixer.audio.pid"
 static BOOL msAudioMissing; // main thread: shown in the mixer
 static const char *msAudioDaemonName(void) { return access("/usr/libexec/audiomxd", F_OK) == 0 ? "audiomxd" : "mediaserverd"; }
@@ -1886,52 +1888,83 @@ static int msAudioDaemonPID(void) {
     free(procs);
     return found;
 }
+// 0 = Mixer's audio part is in the running daemon (or no daemon runs), else the daemon's pid
+static int msAudioDaemonWithoutMixer(void) {
+    static int tok;
+    if (!tok && notify_register_check(MSAUDIOPID, &tok) != NOTIFY_STATUS_OK) { tok = 0; return 0; }
+    uint64_t loaded = 0;
+    notify_get_state(tok, &loaded);
+    int daemon = msAudioDaemonPID();
+    return daemon > 0 && (uint64_t)daemon != loaded ? daemon : 0;
+}
 static void msSetAudioMissing(BOOL missing) {
     if (msAudioMissing == missing) return;
     msAudioMissing = missing;
     if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(rebuild)];
 }
-static void msAudioHealthCheck(void) {
-    static int tok;
-    if (!tok && notify_register_check(MSAUDIOPID, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
-    uint64_t loaded = 0;
-    notify_get_state(tok, &loaded);
-    int daemon = msAudioDaemonPID();
-    static int suspect;
-    if (daemon <= 0 || (uint64_t)daemon == loaded) {
-        if (msAudioMissing) mslog(@"AUDIO %s (pid %d) has Mixer's audio part again", msAudioDaemonName(), daemon);
-        msSetAudioMissing(NO);
-        suspect = 0;
-        return;
-    }
-    if (suspect != daemon) { suspect = daemon; return; } // seen once: may be a daemon still starting
-    msSetAudioMissing(YES);
+static void msAudioHealthCheck(BOOL mayRestart);
+static BOOL msCallActive(void) {
+    static id observer;
+    if (!observer) { Class c = NSClassFromString(@"CXCallObserver"); observer = c ? [c new] : nil; }
+    @try { for (id call in [observer valueForKey:@"calls"]) if (![[call valueForKey:@"hasEnded"] boolValue]) return YES; } @catch (NSException *e) {}
+    return NO;
+}
+// user: a tap on the mixer's note (no limits but a call). Otherwise once per daemon, twice per SpringBoard, idle only.
+static void msRestartAudioDaemon(int daemon, BOOL user) {
     static NSMutableSet *tried;
     static int tries;
     if (!tried) tried = [NSMutableSet set];
-    if ([tried containsObject:@(daemon)] || tries >= 2) {
-        static int reported;
-        if (reported != daemon) { reported = daemon; mslog(@"AUDIO %s (pid %d) runs without Mixer's audio part; not restarting it again", msAudioDaemonName(), daemon); }
-        return;
-    }
-    if (AVAudioSession.sharedInstance.otherAudioPlaying) {
-        static int waited;
-        if (waited != daemon) { waited = daemon; mslog(@"AUDIO %s (pid %d) runs without Mixer's audio part: restart waits until nothing plays", msAudioDaemonName(), daemon); }
-        return;
-    }
-    tries++;
-    [tried addObject:@(daemon)];
+    NSString *why = nil;
+    if (msCallActive()) why = @"a call is active";
+    else if (!user && access(AUDIOHEALOFF, F_OK) == 0) why = @"audioheal.off";
+    else if (!user && ([tried containsObject:@(daemon)] || tries >= 2)) why = @"already tried";
+    else if (!user && AVAudioSession.sharedInstance.otherAudioPlaying) why = @"audio is playing";
+    if (why) { mslog(@"AUDIO %s (pid %d) runs without Mixer's audio part: not restarted (%@)", msAudioDaemonName(), daemon, why); return; }
+    if (!user) { tries++; [tried addObject:@(daemon)]; }
     int r = kill(daemon, SIGTERM);
-    mslog(@"AUDIO %s (pid %d, Mixer's was %llu) runs without Mixer's audio part: restarted it%@", msAudioDaemonName(), daemon, loaded,
+    mslog(@"AUDIO %s (pid %d) runs without Mixer's audio part: restarted it%@%@", msAudioDaemonName(), daemon, user ? @" (tap)" : @"",
           r == 0 ? @"" : [NSString stringWithFormat:@" FAILED (errno %d)", errno]);
+    // the new daemon publishes within a second: look again, which also takes the mixer's note away
+    if (r == 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ msAudioHealthCheck(NO); });
+}
+// Looks once; a mismatch is checked again 5 s later (a daemon that is just starting publishes within a second).
+static void msAudioHealthCheck(BOOL mayRestart) {
+    static BOOL confirming;
+    if (confirming) return;
+    if (!msAudioDaemonWithoutMixer()) {
+        if (msAudioMissing) mslog(@"AUDIO %s has Mixer's audio part again", msAudioDaemonName());
+        msSetAudioMissing(NO);
+        return;
+    }
+    confirming = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        confirming = NO;
+        int daemon = msAudioDaemonWithoutMixer();
+        msSetAudioMissing(daemon != 0);
+        if (daemon && mayRestart) msRestartAudioDaemon(daemon, NO);
+        else if (daemon) mslog(@"AUDIO %s (pid %d) runs without Mixer's audio part", msAudioDaemonName(), daemon);
+    });
+}
+static void msAudioHealthCheck(BOOL mayRestart);
+static void msUserRestartAudio(void) {
+    int daemon = msAudioDaemonWithoutMixer();
+    if (daemon) msRestartAudioDaemon(daemon, YES);
+    else msSetAudioMissing(NO);
 }
 static void msStartAudioHealth(void) {
-    static dispatch_source_t timer; // static: releasing a resumed source cancels it
-    if (timer) return;
-    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 30 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
-    dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { msAudioHealthCheck(); } });
-    dispatch_resume(timer);
+    static BOOL started;
+    if (started) return;
+    started = YES;
+    // right after a respring (safe mode ends with one), when audio is most likely idle: now and a few times more
+    for (NSNumber *t in @[@0, @35, @90, @180])
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t.doubleValue * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ msAudioHealthCheck(YES); });
+}
+static void msAudioHealthOnControlCenter(void) {
+    static CFAbsoluteTime last;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    if (now - last < 60) return;
+    last = now;
+    msAudioHealthCheck(NO);
 }
 static NSString *msAppOutput(NSString *app) {
     if (!app) return nil;
@@ -2759,14 +2792,16 @@ static void msOpenApp(NSString *b) {
     CGFloat w = self.bounds.size.width;
     if (w < 100) return;
     CGFloat y = 10;
-    if (msAudioMissing) { // the audio daemon runs without Mixer: volumes and mixing don't apply
-        UILabel *note = [[UILabel alloc] initWithFrame:CGRectMake(12, y, w - 24, 18)];
-        note.text = @"Mixer audio is not running";
-        note.textColor = [UIColor colorWithWhite:1 alpha:0.7];
-        note.textAlignment = NSTextAlignmentCenter;
-        note.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    if (msAudioMissing) { // the audio daemon runs without Mixer: volumes and mixing don't apply. A tap restarts it.
+        UIButton *note = [UIButton buttonWithType:UIButtonTypeSystem];
+        note.frame = CGRectMake(12, y, w - 24, 22);
+        [note setTitle:@"Mixer audio is not running. Tap to restart." forState:UIControlStateNormal];
+        [note setTitleColor:[UIColor colorWithWhite:1 alpha:0.8] forState:UIControlStateNormal];
+        note.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        note.titleLabel.adjustsFontSizeToFitWidth = YES;
+        [note addAction:[UIAction actionWithHandler:^(UIAction *a) { msUserRestartAudio(); }] forControlEvents:UIControlEventTouchUpInside];
         [self.rowsContent addSubview:note];
-        y += 24;
+        y += 28;
     }
     if (!self.rowsData.count) {
         UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(0, y + 20, w, 40)];
@@ -3711,6 +3746,8 @@ static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
         pressedState[b] = @[@(want), @(NSDate.date.timeIntervalSince1970)];
         if (!soloSuppressUntil) soloSuppressUntil = [NSMutableDictionary dictionary];
         soloSuppressUntil[b] = @(NSDate.date.timeIntervalSince1970 + 10);
+        // web audio is seen by solo and the Now Playing pin as the WebKit session, not as the browser
+        if (msIsWebPage(b)) soloSuppressUntil[@"com.apple.WebKit.GPU"] = soloSuppressUntil[b];
     }
     id path = realPathFor(b);
     if (msIsWebPage(b)) {
@@ -3777,6 +3814,7 @@ static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
 + (void)controlCenterWillPresent {
     mslog(@"MEM cc open %.1f MB", msFootprintMB());
     ccVisible = YES;
+    msAudioHealthOnControlCenter();
     refreshAppList();
 }
 + (void)controlCenterDidDismiss {
