@@ -37,6 +37,8 @@
 - (BOOL)isSharePlayCallSession;
 - (NSArray *)hostProcessAttribution;
 - (id)getCoreSession;
+// a "copy" method: declared, so ARC releases what it returns (called through a cast objc_msgSend it leaked every list)
+- (NSArray *)copyMXCoreSessionList;
 @end
 
 static void blog(NSString *fmt, ...) {
@@ -559,8 +561,10 @@ static int my_should(void *in, void *victim, uint64_t flag) {
 #define SESFILE MIXDIR "sessions.plist"  // audiomxd writes: array of session dicts
 #define VOLNOTE "com.goldenappleguy.mixer.audio.volumes"
 #define SESNOTE "com.goldenappleguy.mixer.audio.sessions"
+#define BOOSTFILE MIXDIR "boost.plist"   // SpringBoard writes the limiter settings
+#define BOOSTDEBUG MIXDIR "boost.debug"  // exists = per-buffer boost stats in the log
+#import "Boost.h"
 
-static dispatch_source_t mixTimer; // static: releasing a resumed source cancels it
 static NSMapTable *duckSources; // weak session key -> strong MXDuckingSource
 static BOOL mixerWasOff = YES;
 static NSDictionary *lastVolumes;
@@ -581,9 +585,10 @@ static id mixMakeSource(float volume) {
 
 static void mixApplySession(id s, float target) {
     @try {
+        target = fminf(fmaxf(target, 0.0f), 4.0f);
         id src;
         @synchronized(mixableLock()) { src = [duckSources objectForKey:s]; }
-        if (target < 0.999f) {
+        if (fabsf(target - 1.0f) >= 0.001f) {
             if (src) {
                 typedef void (*SetFloatFn)(id, SEL, float);
                 ((SetFloatFn)objc_msgSend)(src, @selector(setDuckVolume:), target);
@@ -607,14 +612,17 @@ static void mixApplySession(id s, float target) {
     } @catch (NSException *e) { blog(@"VOL exception %@ %@", e.name, e.reason); }
 }
 
+static void mxoKick(void); // Outputs.h: a session started or stopped, look at the speaker output soon
 static void mixCycle(void) {
     @autoreleasepool {
         if (!mixerAPI) return;
         BOOL off = access(MIXOFF, F_OK) == 0 || access(OFF, F_OK) == 0;
         NSDictionary *vols = off ? nil : [NSDictionary dictionaryWithContentsOfFile:@(VOLFILE)];
         id mgr = mixMgr();
-        NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
+        NSArray *sessions = mgr ? [mgr copyMXCoreSessionList] : nil;
         NSMutableArray *out = [NSMutableArray array];
+        MXBoostSettings bs = mxBoostSettings(@(BOOSTFILE));
+        BOOL anyBoost = NO;
         for (id s in sessions) {
             @try {
                 if (!isMedia(s)) continue;
@@ -623,14 +631,18 @@ static void mixCycle(void) {
                 // Mixer stores browser audio under the browser (Always Show uses the app's ID)
                 BOOL hosted = [d isEqualToString:@"com.apple.WebKit.GPU"] || isServiceDisplay(d);
                 NSNumber *v = hosted ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
-                float target = v ? v.floatValue : 1.0f;
+                float app = fminf(fmaxf(v ? v.floatValue : 1.0f, 0.0f), 4.0f);
+                float target = app;
+                // until an output is limited (boost.off, no hook, or no output wrapped) nothing goes above 100%
+                if (!mxBoostReady()) target = fminf(target, 1.0f);
                 if (!off) mixApplySession(s, target);
-                BOOL ducked;
-                @synchronized(mixableLock()) { ducked = [duckSources objectForKey:s] != nil; }
+                if (!off && target > 1.001f) anyBoost = YES;
                 int pid = sessionRealPID(s);
+                mxWatchExit(pid, mixq, ^{ mixKick(); }); // the app quitting takes its row away
                 NSMutableDictionary *row = [@{@"displayID": d, @"name": [s clientName] ?: @"",
                                  @"pid": @(pid), @"playing": @([s isPlaying] ? 1 : 0),
-                                 @"category": [s audioCategory] ?: @"", @"volume": @(ducked ? target : 1.0f)} mutableCopy];
+                                 @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : target)} mutableCopy];
+                if (!off && target < app - 0.001f) row[@"capped"] = @YES; // boosted in Mixer, held at 100% here
                 // The app's OWN interruption style (bypassing MixerAudio's restyle): 1/4/8 interrupt others,
                 // anything else (0x10 mix, 0x20 duck) means the app itself asked to play alongside others.
                 // Mixer uses this to keep such sessions (Discord sounds, muted video) out of solo/pin.
@@ -703,6 +715,11 @@ static void mixCycle(void) {
             }
             blog(@"VOL mixer off, ducks released");
         }
+        // the output stage only limits: the sessions are already at their levels. With the limiter off it does nothing.
+        mxBoostSetState(anyBoost && bs.limit, access(BOOSTDEBUG, F_OK) == 0, bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs, bs.loudness);
+        // any session started or stopped, alarms and ringtones too (they aren't in the published list): look at the
+        // speaker output, so an alarm gets full level while the speaker is already playing
+        mxoKick();
         mixerWasOff = off;
         lastVolumes = vols;
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
@@ -713,6 +730,8 @@ static void mixCycle(void) {
         }
     }
 }
+
+#import "Outputs.h"
 
 static void mixerStart(void) {
     id mgr = mixMgr();
@@ -733,29 +752,37 @@ static void mixerStart(void) {
     mixq = dispatch_queue_create("mixer.audio", DISPATCH_QUEUE_SERIAL);
     int token;
     notify_register_dispatch(VOLNOTE, &token, mixq, ^(int t) { mixCycle(); });
-    mixTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mixq);
-    dispatch_source_set_timer(mixTimer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), 15 * NSEC_PER_SEC, 1 * NSEC_PER_SEC); // fallback only: hooks drive the real updates
-    dispatch_source_set_event_handler(mixTimer, ^{ mixCycle(); });
-    dispatch_resume(mixTimer);
+    // no timer: session hooks, volume changes and apps quitting (mxWatchExit) drive every update
+    dispatch_async(mixq, ^{ @autoreleasepool { mixCycle(); } });
     blog(@"VOL mixer running");
 }
 
 %ctor {
     @autoreleasepool {
         if (!mxInAudioDaemon() || mxAudioGeneration() != 17) return; // iOS 14-16: MixerAudio15/14 in mediaserverd
+        // loaded here: SpringBoard compares this with the running audio daemon (audio started without Mixer = restart it)
+        { static int pidTok; if (notify_register_check("com.goldenappleguy.mixer.audio.pid", &pidTok) == NOTIFY_STATUS_OK) { notify_set_state(pidTok, (uint64_t)getpid()); notify_post("com.goldenappleguy.mixer.audio.pid"); } }
         char build[32] = {0};
         size_t len = sizeof build - 1;
         sysctlbyname("kern.osversion", build, &len, NULL, 0);
+        unlink(OUTREADY); // written again once per-app output is in: none left over from an earlier boot
         MXImage im;
         if (!mxMediaExperience(&im, NULL)) { blog(@"build %s: MediaExperience not readable", build); return; }
         void *fn = mxFindShouldInterrupt(&im);
+        mkdir(MIXDIR, 0777);
+        mxOutputsInstall(&im);
         free((void *)im.starts);
         if (!fn) { blog(@"build %s: CMSUtility_ShouldInterrupt not found", build); return; }
-        MSHookFunction(mxSign(fn), (void *)my_should, (void **)&orig_should);
+        mkdir(MIXDIR, 0777); // for the hook guards
+        if (mxHookBegin(MIXDIR "should.installing")) {
+            MSHookFunction(mxSign(fn), (void *)my_should, (void **)&orig_should);
+            mxHookEnd(MIXDIR "should.installing");
+        } else blog(@"build %s: hook skipped: audiomxd died twice installing it this boot", build);
         Class c = objc_getClass("MXCoreSession");
         if (c && [c instancesRespondToSelector:@selector(mixesWithEveryone)] && [c instancesRespondToSelector:@selector(hostProcessAttribution)])
             %init(Web, MXCoreSession = c);
         else blog(@"MXCoreSession methods missing");
+        mxBoostInstall(access(MIXDIR "outputs.off", F_OK) != 0);
         mixerStart();
         blog(@"loaded in %s, build %s, hook %@", getprogname(), build, orig_should ? @"installed" : @"FAILED");
     }

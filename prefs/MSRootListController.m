@@ -258,8 +258,8 @@ static int MSPlayerModuleAdded(void) {
 }
 static NSString *MSPlayerModuleFooter(void) {
     switch (MSPlayerModuleAdded()) {
-        case 1: return MSLocalized(@"Mixer Player is in Control Center. It has the player pages and volume mixer.");
-        case 0: return MSLocalized(@"Mixer Player isn't in Control Center yet. Add it there to get the player pages and volume mixer.");
+        case 1: return MSLocalized(@"Mixer Player is in Control Center. It has the player pages and volume mixer. The output volume modules each set the level of one output.");
+        case 0: return MSLocalized(@"Mixer Player isn't in Control Center yet. Add it there to get the player pages and volume mixer. The output volume modules each set the level of one output.");
         default: return nil; // keep the plist's general footer
     }
 }
@@ -598,7 +598,7 @@ static Class MSPaddedSliderClass(Class base) {
         message:[NSString stringWithFormat:MSLocalized(@"From %1$@ to %2$@."), [self numberText:min], [self textForValue:max]]
         preferredStyle:UIAlertControllerStyleAlert];
     [alert addTextFieldWithConfigurationHandler:^(UITextField *field) {
-        field.keyboardType = [self decimals] ? UIKeyboardTypeDecimalPad : UIKeyboardTypeNumberPad;
+        field.keyboardType = min < 0 ? UIKeyboardTypeNumbersAndPunctuation : [self decimals] ? UIKeyboardTypeDecimalPad : UIKeyboardTypeNumberPad;
         field.text = [self numberText:slider.value];
         field.clearButtonMode = UITextFieldViewModeWhileEditing;
     }];

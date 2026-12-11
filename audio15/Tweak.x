@@ -177,6 +177,11 @@ static dispatch_queue_t listq;
 static NSData *lastListData;
 static BOOL listPending;
 
+#define blog plog
+#define MIXDIR "/var/mobile/Library/Caches/com.apple.mediaserverd/"
+#import "../audio/Boost.h"
+#define switchOnDebug (access(MIXDIR "boost.debug", F_OK) == 0)
+
 // ---- Per-app volume ----
 // (session, command, interruptor name, status, quiet volume, volume change duration, reason[, interruptor
 // bundle ID: iOS 16 and later]). Unused ones are NULL; the iOS 16 one is passed as NULL too, which iOS 15 ignores.
@@ -187,6 +192,38 @@ static NSMapTable *duckedLevel; // weak session -> NSNumber level we last sent
 static NSMapTable *duckedPlaying; // weak session -> NSNumber playing when we last sent
 static NSDictionary *volumes;
 static NSDate *lastReapply;
+// The levels Mixer holds, readable from any thread: iOS 15 has no ducking source, so mediaserverd doesn't know the duck
+// is Mixer's. When it re-evaluates ducking (a new audio queue at a track change, a buffering restart...) it sends the
+// app an Unduck, and the app jumps to full volume until Mixer ducks it again. mx_post turns those into Mixer's level.
+static NSMapTable *heldLevel; // weak session -> NSNumber
+static NSObject *heldLock;
+static PostCmdFn orig_post;
+static int mx_post(void *session, int cmd, CFStringRef client, CFTypeRef status, CFNumberRef duckVolume,
+                   CFNumberRef fadeDuration, CFTypeRef reason, CFTypeRef interruptorBundleID) {
+    if (session && (cmd == 2 || cmd == 3) && heldLock) {
+        @try {
+            NSNumber *held;
+            @synchronized(heldLock) { held = [heldLevel objectForKey:(__bridge id)session]; }
+            if (held) {
+                float mine = held.floatValue, theirs = 1.0f, level = mine;
+                if (cmd == 2 && duckVolume) { CFNumberGetValue(duckVolume, kCFNumberFloat32Type, &theirs); level = mine * theirs; }
+                Dl_info di = {0};
+                dladdr(__builtin_return_address(0), &di);
+                plog(@"VOL %@ from iOS (%s) for %@: sent as Duck %.2f (Mixer %.2f)", cmd == 3 ? @"Unduck" : [NSString stringWithFormat:@"Duck %.2f", theirs],
+                     di.dli_sname ?: "?", describe((__bridge id)session), level, mine);
+                CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &level);
+                int r = orig_post(session, 2, client, status, vn, fadeDuration, reason, interruptorBundleID);
+                CFRelease(vn);
+                return r;
+            }
+        } @catch (NSException *e) {}
+    }
+    return orig_post(session, cmd, client, status, duckVolume, fadeDuration, reason, interruptorBundleID);
+}
+static void setHeld(id s, NSNumber *level) {
+    if (!heldLock) return;
+    @synchronized(heldLock) { if (level) [heldLevel setObject:level forKey:s]; else [heldLevel removeObjectForKey:s]; }
+}
 
 static void loadVolumes(void) {
     volumes = [NSDictionary dictionaryWithContentsOfFile:[logDir stringByAppendingPathComponent:@"volumes.plist"]] ?: @{};
@@ -206,8 +243,9 @@ static void applyVolume(id s, float target, BOOL playing, BOOL force) {
     if (!postCmd || !duckedLevel) return;
     NSNumber *had = [duckedLevel objectForKey:s];
     BOOL wasPlaying = [[duckedPlaying objectForKey:s] boolValue];
-    if (target < 0.995f) {
+    if (fabsf(target - 1.0f) >= 0.005f) { // below 100% quieter, above it boosted
         if (target < 0) target = 0;
+        [duckedPlaying setObject:@(playing) forKey:s]; // also when nothing is sent, or a resume after a pause goes unseen
         if (had && fabsf(had.floatValue - target) < 0.005f && !force && !(playing && !wasPlaying)) return;
         float fade = had ? 0.1f : 0.15f;
         CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &target);
@@ -222,7 +260,9 @@ static void applyVolume(id s, float target, BOOL playing, BOOL force) {
             plog(@"VOL duck %@ -> %.2f (r %d)", describe(s), target, r);
         [duckedLevel setObject:@(target) forKey:s];
         [duckedPlaying setObject:@(playing) forKey:s];
+        setHeld(s, @(target));
     } else if (had) {
+        setHeld(s, nil); // before the Unduck below, so it passes through
         float fade = 0.15f;
         CFNumberRef fn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &fade);
         NSString *client = str(s, "clientName");
@@ -242,6 +282,8 @@ static void writeSessionList(void) {
     NSArray *all;
     @synchronized(trackLock) { all = trackedSessions.allObjects; }
     NSMutableArray *out = [NSMutableArray array];
+    MXBoostSettings bs = mxBoostSettings([logDir stringByAppendingPathComponent:@"boost.plist"]);
+    BOOL anyBoost = NO;
     BOOL volOn = postCmd && access([logDir stringByAppendingPathComponent:@"vol.off"].UTF8String, F_OK) != 0;
     BOOL reapply = !lastReapply || -lastReapply.timeIntervalSinceNow > 10; // the app or iOS may have unducked it
     if (reapply) lastReapply = NSDate.date;
@@ -252,6 +294,7 @@ static void writeSessionList(void) {
             if (!d.length || [d isEqualToString:@"?"] || [d isEqualToString:@"-"]) continue;
             int pid = pidOf(s);
             if (pid <= 0 || (kill(pid, 0) != 0 && errno != EPERM)) continue; // EPERM = alive, just not ours
+            mxWatchExit(pid, listq, ^{ @try { writeSessionList(); } @catch (NSException *e) {} }); // the app quitting drops its row
             BOOL playing = flagOf(s, "isPlaying");
             NSMutableDictionary *row = [@{@"displayID": d, @"name": str(s, "clientName"), @"pid": @(pid),
                                           @"playing": @(playing ? 1 : 0), @"category": str(s, "audioCategory"),
@@ -268,12 +311,17 @@ static void writeSessionList(void) {
                     for (id x in list) if ([x isKindOfClass:NSDictionary.class] && [x[@"BundleID"] isKindOfClass:NSString.class]) { row[@"host"] = x[@"BundleID"]; break; }
             }
             NSNumber *v = (row[@"host"] ? volumes[row[@"host"]] : nil) ?: volumes[d];
-            float target = volOn && [v isKindOfClass:NSNumber.class] ? v.floatValue : 1.0f;
+            float app = volOn && [v isKindOfClass:NSNumber.class] ? fminf(fmaxf(v.floatValue, 0.0f), 4.0f) : 1.0f;
+            float target = app;
+            if (!mxBoostReady()) target = fminf(target, 1.0f); // nothing could limit it
+            if (target > 1.001f) anyBoost = YES;
             @try { applyVolume(s, target, playing, reapply && playing); } @catch (NSException *e) { plog(@"VOL exception %@", e.name); }
-            if ([duckedLevel objectForKey:s]) row[@"volume"] = @(target);
+            row[@"volume"] = @(target); // what plays: capped at 100% while no output is limited
+            if (target < app - 0.001f) row[@"capped"] = @YES;
             [out addObject:row];
         } @catch (NSException *e) {}
     }
+    mxBoostSetState(anyBoost && bs.limit, switchOnDebug, bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs, bs.loudness);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     if (!data || [data isEqualToData:lastListData]) return;
     lastListData = data;
@@ -325,6 +373,8 @@ static void trackAndKick(id s, BOOL keep) {
 %ctor {
     @autoreleasepool {
         if (!mxInAudioDaemon() || mxAudioGeneration() != 15) return; // iOS 14: MixerAudio14, iOS 17+: MixerAudio
+        // loaded here: SpringBoard compares this with the running audio daemon (audio started without Mixer = restart it)
+        { static int pidTok; if (notify_register_check("com.goldenappleguy.mixer.audio.pid", &pidTok) == NOTIFY_STATUS_OK) { notify_set_state(pidTok, (uint64_t)getpid()); notify_post("com.goldenappleguy.mixer.audio.pid"); } }
         logq = dispatch_queue_create("mixer.audio.log", DISPATCH_QUEUE_SERIAL);
         for (NSString *d in @[@"/var/mobile/Library/Caches/com.apple.mediaserverd", @"/private/var/tmp"]) {
             if ([@"x" writeToFile:[d stringByAppendingPathComponent:@"mixer-audio.writetest"] atomically:NO encoding:NSUTF8StringEncoding error:nil]) { logDir = d; break; }
@@ -347,6 +397,7 @@ static void trackAndKick(id s, BOOL keep) {
         free((void *)im.starts);
         if (!fn) { plog(@"CMSUtility_ShouldInterrupt not found: not hooking"); return; }
         MSHookFunction(mxSign(fn), (void *)mx_should, (void **)&orig_should);
+        mxBoostInstall(false);
         if (c && access([logDir stringByAppendingPathComponent:@"list.off"].UTF8String, F_OK) != 0) {
             trackedSessions = [NSHashTable weakObjectsHashTable];
             trackLock = [NSObject new];
@@ -357,6 +408,15 @@ static void trackAndKick(id s, BOOL keep) {
             else if (!pf) plog(@"volume: CMSUtility_PostInterruptionCommandNotification not found, volume off");
             else {
                 postCmd = (PostCmdFn)mxSign(pf);
+                // iOS's own Duck/Unduck for a session Mixer holds below or above 100% keeps Mixer's level
+                if (access([logDir stringByAppendingPathComponent:@"keepduck.off"].UTF8String, F_OK) != 0) {
+                    heldLevel = [NSMapTable weakToStrongObjectsMapTable];
+                    heldLock = [NSObject new];
+                    MSHookFunction((void *)postCmd, (void *)mx_post, (void **)&orig_post);
+                    if (orig_post) postCmd = orig_post; // Mixer's own commands go straight through
+                    else heldLock = nil;
+                    plog(@"volume: iOS Duck/Unduck for held sessions keeps Mixer's level %@", orig_post ? @"on" : @"FAILED");
+                }
                 duckedLevel = [NSMapTable weakToStrongObjectsMapTable];
                 duckedPlaying = [NSMapTable weakToStrongObjectsMapTable];
                 dispatch_sync(listq, ^{ loadVolumes(); });
@@ -366,12 +426,7 @@ static void trackAndKick(id s, BOOL keep) {
                 });
                 plog(@"volume on: %@/volumes.plist", logDir);
             }
-            // a timer keeps playing flags fresh and drops sessions of apps that quit
-            static dispatch_source_t t;
-            t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, listq);
-            dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
-            dispatch_source_set_event_handler(t, ^{ @autoreleasepool { @try { writeSessionList(); } @catch (NSException *e) {} } });
-            dispatch_resume(t);
+            // no timer: the session hooks, volume changes and apps quitting (mxWatchExit) drive the list
         }
         plog(@"hooked CMSUtility_ShouldInterrupt (mixing %@)", access([logDir stringByAppendingPathComponent:@"mix.off"].UTF8String, F_OK) == 0 ? @"off: log only" : @"on");
     }

@@ -41,6 +41,10 @@ static void plog(NSString *fmt, ...) {
 
 static BOOL switchOn(NSString *name) { return access([logDir stringByAppendingPathComponent:name].UTF8String, F_OK) == 0; }
 
+#define blog plog
+#define MIXDIR "/var/mobile/Library/Caches/com.apple.mediaserverd/"
+#import "../audio/Boost.h"
+
 // ---- MediaExperience internals ----
 typedef CFTypeRef (*GetObjFn)(void *s);
 typedef int (*GetIntFn)(void *s);
@@ -171,6 +175,35 @@ static NSMutableDictionary<NSValue *, NSNumber *> *duckedLevel, *duckedPlaying;
 static NSDictionary *volumes;
 static NSDate *lastReapply;
 static NSData *lastListData;
+// The levels Mixer holds, readable from any thread. mediaserverd doesn't know a duck is Mixer's: when it re-evaluates
+// ducking it sends the app an Unduck mid-playback (seen on iOS 15 every few minutes, app solo) and the app jumps to
+// full volume until Mixer ducks it again. mx_post turns iOS's Duck/Unduck for a held session into Mixer's level.
+static NSMutableDictionary<NSValue *, NSNumber *> *heldLevel;
+static NSObject *heldLock;
+static PostCmdFn orig_post;
+static int mx_post(void *session, int cmd, CFStringRef client, CFTypeRef status, CFNumberRef duckVolume, CFNumberRef fadeDuration) {
+    if (session && (cmd == 2 || cmd == 3) && heldLock) {
+        @try {
+            NSNumber *held;
+            @synchronized(heldLock) { held = heldLevel[[NSValue valueWithPointer:session]]; }
+            if (held) {
+                float mine = held.floatValue, theirs = 1.0f, level = mine;
+                if (cmd == 2 && duckVolume) { CFNumberGetValue(duckVolume, kCFNumberFloat32Type, &theirs); level = mine * theirs; }
+                plog(@"VOL %@ from iOS for %@: sent as Duck %.2f (Mixer %.2f)", cmd == 3 ? @"Unduck" : [NSString stringWithFormat:@"Duck %.2f", theirs],
+                     describe(session), level, mine);
+                CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &level);
+                int r = orig_post(session, 2, client, status, vn, fadeDuration);
+                CFRelease(vn);
+                return r;
+            }
+        } @catch (NSException *e) {}
+    }
+    return orig_post(session, cmd, client, status, duckVolume, fadeDuration);
+}
+static void setHeld(NSValue *key, NSNumber *level) {
+    if (!heldLock) return;
+    @synchronized(heldLock) { heldLevel[key] = level; }
+}
 static BOOL listPending;
 
 static void loadVolumes(void) {
@@ -182,9 +215,10 @@ static void applyVolume(void *s, NSValue *key, float target, BOOL playing, BOOL 
     NSNumber *had = duckedLevel[key];
     BOOL wasPlaying = duckedPlaying[key].boolValue;
     CFStringRef client = (__bridge CFStringRef)sClientName(s);
-    if (target < 0.995f) {
+    if (fabsf(target - 1.0f) >= 0.005f) { // below 100% quieter, above it boosted
         if (target < 0) target = 0;
         BOOL changed = !had || fabsf(had.floatValue - target) >= 0.005f || (playing && !wasPlaying);
+        duckedPlaying[key] = @(playing); // also when nothing is sent, or a resume after a pause goes unseen
         if (!changed && !force) return;
         float fade = had ? 0.1f : 0.15f;
         CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &target);
@@ -193,7 +227,9 @@ static void applyVolume(void *s, NSValue *key, float target, BOOL playing, BOOL 
         CFRelease(vn); CFRelease(fn);
         if (changed) plog(@"VOL duck %@ -> %.2f (r %d)", describe(s), target, r);
         duckedLevel[key] = @(target);
+        setHeld(key, @(target));
     } else if (had) {
+        setHeld(key, nil); // before the Unduck below, so it passes through
         float fade = 0.15f;
         CFNumberRef fn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &fade);
         int r = postCmd(s, 3, client, NULL, NULL, fn);
@@ -204,22 +240,27 @@ static void applyVolume(void *s, NSValue *key, float target, BOOL playing, BOOL 
     duckedPlaying[key] = @(playing);
 }
 
+static void kick(void);
 static void writeSessionList(void) {
     BOOL volOn = postCmd && !switchOn(@"vol.off");
     BOOL reapply = !lastReapply || -lastReapply.timeIntervalSinceNow > 10; // the app or iOS may have unducked it
     if (reapply) lastReapply = NSDate.date;
     NSMutableArray *out = [NSMutableArray array];
+    MXBoostSettings bs = mxBoostSettings([logDir stringByAppendingPathComponent:@"boost.plist"]);
+    BOOL anyBoost = NO;
     for (NSValue *key in [tracked copy]) {
         void *s = key.pointerValue;
         int pid = sPID(s);
         // drop sessions iOS has let go of (we hold the only reference) or whose app is gone
         if (CFGetRetainCount((CFTypeRef)s) <= 1 || pid <= 0 || (kill(pid, 0) != 0 && errno != EPERM)) {
             [tracked removeObject:key];
+            setHeld(key, nil);
             [duckedLevel removeObjectForKey:key];
             [duckedPlaying removeObjectForKey:key];
             CFRelease((CFTypeRef)s);
             continue;
         }
+        mxWatchExit(pid, listq, ^{ kick(); }); // the app quitting drops its session
         @try {
             if (!isMedia(s)) continue;
             NSString *d = sDisplayID(s);
@@ -228,12 +269,17 @@ static void writeSessionList(void) {
                                           @"playing": @(playing ? 1 : 0), @"category": sCategory(s),
                                           @"volume": @1.0, @"mixes": @(getMixes(s) != 0)} mutableCopy];
             NSNumber *v = volumes[d];
-            float target = volOn && [v isKindOfClass:NSNumber.class] ? v.floatValue : 1.0f;
+            float app = volOn && [v isKindOfClass:NSNumber.class] ? fminf(fmaxf(v.floatValue, 0.0f), 4.0f) : 1.0f;
+            float target = app;
+            if (!mxBoostReady()) target = fminf(target, 1.0f); // nothing could limit it
+            if (target > 1.001f) anyBoost = YES;
             @try { applyVolume(s, key, target, playing, reapply && playing); } @catch (NSException *e) { plog(@"VOL exception %@", e.name); }
-            if (duckedLevel[key]) row[@"volume"] = @(target);
+            row[@"volume"] = @(target); // what plays: capped at 100% while no output is limited
+            if (target < app - 0.001f) row[@"capped"] = @YES;
             [out addObject:row];
         } @catch (NSException *e) {}
     }
+    mxBoostSetState(anyBoost && bs.limit, switchOn(@"boost.debug"), bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs, bs.loudness);
     NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
     if (!data || [data isEqualToData:lastListData]) return;
     lastListData = data;
@@ -273,6 +319,8 @@ static long mx_setPlaying(void *s, int playing) {
 %ctor {
     @autoreleasepool {
         if (!mxInAudioDaemon() || mxAudioGeneration() != 14) return; // iOS 15+: MixerAudio15 / MixerAudio
+        // loaded here: SpringBoard compares this with the running audio daemon (audio started without Mixer = restart it)
+        { static int pidTok; if (notify_register_check("com.goldenappleguy.mixer.audio.pid", &pidTok) == NOTIFY_STATUS_OK) { notify_set_state(pidTok, (uint64_t)getpid()); notify_post("com.goldenappleguy.mixer.audio.pid"); } }
         logq = dispatch_queue_create("mixer.audio.log", DISPATCH_QUEUE_SERIAL);
         for (NSString *d in @[@"/var/mobile/Library/Caches/com.apple.mediaserverd", @"/private/var/tmp"]) {
             if ([@"x" writeToFile:[d stringByAppendingPathComponent:@"mixer-audio.writetest"] atomically:NO encoding:NSUTF8StringEncoding error:nil]) { logDir = d; break; }
@@ -297,6 +345,7 @@ static long mx_setPlaying(void *s, int playing) {
             plog(@"hooked CMSUtility_ShouldInterrupt (mixing %@)", switchOn(@"mix.off") ? @"off: log only" : @"on");
         }
 
+        mxBoostInstall(false);
         if (switchOn(@"list.off")) { plog(@"session list off (list.off)"); return; }
         if (!setPlaying) { plog(@"cmsSetIsPlaying not found: no session list"); return; }
         listq = dispatch_queue_create("mixer.audio.list", DISPATCH_QUEUE_SERIAL);
@@ -306,6 +355,14 @@ static long mx_setPlaying(void *s, int playing) {
         if (switchOn(@"vol.off")) plog(@"volume off (vol.off)");
         else if (!post) plog(@"CMSUtility_PostInterruptionCommandNotification not found: volume off");
         else if ((postCmd = (PostCmdFn)mxSign(post))) {
+            if (!switchOn(@"keepduck.off")) {
+                heldLevel = [NSMutableDictionary dictionary];
+                heldLock = [NSObject new];
+                MSHookFunction((void *)postCmd, (void *)mx_post, (void **)&orig_post);
+                if (orig_post) postCmd = orig_post; // Mixer's own commands go straight through
+                else heldLock = nil;
+                plog(@"volume: iOS Duck/Unduck for held sessions keeps Mixer's level %@", orig_post ? @"on" : @"FAILED");
+            }
             dispatch_sync(listq, ^{ loadVolumes(); });
             int tok;
             notify_register_dispatch("com.goldenappleguy.mixer.audio.volumes", &tok, listq, ^(int t) {
@@ -315,10 +372,6 @@ static long mx_setPlaying(void *s, int playing) {
         }
         MSHookFunction(mxSign(setPlaying), (void *)mx_setPlaying, (void **)&orig_setPlaying);
         plog(@"session list on: %@/sessions.plist", logDir);
-        static dispatch_source_t t;
-        t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, listq);
-        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
-        dispatch_source_set_event_handler(t, ^{ @autoreleasepool { @try { writeSessionList(); } @catch (NSException *e) {} } });
-        dispatch_resume(t);
+        // no timer: playing changes (cmsSetIsPlaying), volume changes and apps quitting (mxWatchExit) drive the list
     }
 }

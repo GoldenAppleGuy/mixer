@@ -26,7 +26,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>The player pages and volume mixer are in the Mixer Player module, added in Control Center settings.</string>
+			<string>The player pages and volume mixer are in the Mixer Player module. The output volume modules each set the level of one output. All are added in Control Center settings.</string>
 			<key>id</key>
 			<string>ControlCenterGroup</string>
 			<key>label</key>
@@ -251,6 +251,198 @@
 			<string>MixerTimeRemaining</string>
 			<key>label</key>
 			<string>Time Remaining</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Lets each app's volume go above 100%, up to the maximum. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting and works only while an app is above 100%. Ceiling (default -1 dB) is the highest level it lets through: higher is louder, lower leaves more room for Bluetooth headphones. Release (80 ms) is how fast it recovers after a peak: shorter is louder but can pump. Hold (5 ms) is how long it waits before recovering: longer sounds steadier. Loudness (50%) rounds off peaks before the limiter: higher is louder and fuller, lower is cleaner. Press and hold a value to type it. With the limiter off, boosted sound can distort.</string>
+			<key>label</key>
+			<string>Volume Boost</string>
+			<key>boost</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>VolumeBoost</string>
+			<key>label</key>
+			<string>Volume Boost</string>
+			<key>boost</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>200</integer>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>MaxBoost</string>
+			<key>label</key>
+			<string>Maximum Boost</string>
+			<key>boost</key>
+			<true/>
+			<key>validTitles</key>
+			<array>
+				<string>150%</string>
+				<string>200%</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>150</integer>
+				<integer>200</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>Limiter</string>
+			<key>label</key>
+			<string>Limiter</string>
+			<key>boost</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>cellClass</key>
+			<string>MSIntegerSliderCell</string>
+			<key>key</key>
+			<string>LimiterCeilingDB</string>
+			<key>inlineLabel</key>
+			<string>Ceiling</string>
+			<key>default</key>
+			<real>-1.0</real>
+			<key>min</key>
+			<real>-12.0</real>
+			<key>max</key>
+			<real>0.0</real>
+			<key>isSegmented</key>
+			<true/>
+			<key>segmentCount</key>
+			<integer>24</integer>
+			<key>showValue</key>
+			<true/>
+			<key>valueSuffix</key>
+			<string> dB</string>
+			<key>boost</key>
+			<true/>
+			<key>decimals</key>
+			<integer>1</integer>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>cellClass</key>
+			<string>MSIntegerSliderCell</string>
+			<key>key</key>
+			<string>LimiterReleaseMs</string>
+			<key>inlineLabel</key>
+			<string>Release</string>
+			<key>default</key>
+			<integer>80</integer>
+			<key>min</key>
+			<integer>10</integer>
+			<key>max</key>
+			<integer>500</integer>
+			<key>isSegmented</key>
+			<true/>
+			<key>segmentCount</key>
+			<integer>49</integer>
+			<key>showValue</key>
+			<true/>
+			<key>valueSuffix</key>
+			<string> ms</string>
+			<key>boost</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>cellClass</key>
+			<string>MSIntegerSliderCell</string>
+			<key>key</key>
+			<string>LimiterHoldMs</string>
+			<key>inlineLabel</key>
+			<string>Hold</string>
+			<key>default</key>
+			<integer>5</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>max</key>
+			<integer>50</integer>
+			<key>isSegmented</key>
+			<true/>
+			<key>segmentCount</key>
+			<integer>50</integer>
+			<key>showValue</key>
+			<true/>
+			<key>valueSuffix</key>
+			<string> ms</string>
+			<key>boost</key>
+			<true/>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>cellClass</key>
+			<string>MSIntegerSliderCell</string>
+			<key>key</key>
+			<string>Loudness</string>
+			<key>inlineLabel</key>
+			<string>Loudness</string>
+			<key>default</key>
+			<integer>50</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>max</key>
+			<integer>100</integer>
+			<key>isSegmented</key>
+			<true/>
+			<key>segmentCount</key>
+			<integer>20</integer>
+			<key>showValue</key>
+			<true/>
+			<key>valueSuffix</key>
+			<string>%</string>
+			<key>boost</key>
+			<true/>
 		</dict>
 		<dict>
 			<key>cell</key>
