@@ -149,20 +149,25 @@ static void mxoReadVolume(int token) {
     mxoSpkUser = g * g; // slider position to loudness: square curve, like a fader
     mxoApplySpeakerGain();
 }
-// Battery: the speaker is looked at once a second only while it plays. Idle, every 30 s (with a wide leeway), and
-// a session starting or stopping (mixCycle) asks for a look shortly after (mxoKick).
-static dispatch_source_t mxoTimer;
+// No polling: CoreAudio tells when the speaker output starts or stops running ('goin' listener on its device), and
+// mixCycle (a session started or stopped) asks for a look too (mxoKick). Alarms are looked for only then.
 static dispatch_queue_t mxoQ;
-static void mxoSetTickRate(BOOL active) {
-    if (!mxoTimer) return;
-    uint64_t every = active ? NSEC_PER_SEC : 30 * NSEC_PER_SEC;
-    dispatch_source_set_timer(mxoTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)every), every, active ? NSEC_PER_SEC / 4 : 10 * NSEC_PER_SEC);
+typedef OSStatus (*MXOGetPropFn)(uint32_t, const MXBPropAddress *, uint32_t, const void *, uint32_t *, void *);
+// 1 running, 0 stopped, -1 can't tell (then the frame count decides)
+static int mxoSpeakerRunning(void) {
+    static MXOGetPropFn get;
+    if (!get) get = (MXOGetPropFn)dlsym(RTLD_DEFAULT, "AudioObjectGetPropertyData");
+    uint32_t dev = atomic_load(&mxbSpkDev), running = 0, size = sizeof running;
+    MXBPropAddress a = {'goin', 'glob', 0};
+    if (!get || !dev || get(dev, &a, 0, NULL, &size, &running) != 0) return -1;
+    return running != 0;
 }
 static void mxoSpeakerTick(void) {
     static uint64_t last;
     static int lastActive = -1, tok;
     uint64_t now = mxBoostSpeakerFrames();
-    int active = now != last;
+    int running = mxoSpeakerRunning();
+    int active = running >= 0 ? running : now != last;
     last = now;
     BOOL alert = active && mxoSpkUser < 0.999f && mxoAlertPlaying(); // only looked at while the speaker plays
     if (alert != mxoAlertOn) {
@@ -172,16 +177,28 @@ static void mxoSpeakerTick(void) {
     }
     if (active == lastActive) return;
     lastActive = active;
-    mxoSetTickRate(active);
     if (!tok) notify_register_check(SPKACTIVE, &tok);
     notify_set_state(tok, active);
     notify_post(SPKACTIVE);
 }
 static void mxoKick(void) {
     if (!mxoQ) return;
-    // frames start a moment after the session does: look twice
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), mxoQ, ^{ @autoreleasepool { mxoSpeakerTick(); } });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)), mxoQ, ^{ @autoreleasepool { mxoSpeakerTick(); } });
+    dispatch_async(mxoQ, ^{ @autoreleasepool { mxoSpeakerTick(); } });
+}
+// the speaker's device: listen for it starting and stopping (each device once; a new one replaces it on a new HAL setup)
+typedef OSStatus (*MXOAddListenerFn)(uint32_t, const MXBPropAddress *, dispatch_queue_t, void (^)(uint32_t, const MXBPropAddress *));
+static void mxoWatchSpeaker(uint32_t dev) {
+    dispatch_async(mxoQ, ^{
+        static NSMutableSet *watched;
+        if (!watched) watched = [NSMutableSet set];
+        if (!dev || [watched containsObject:@(dev)]) return;
+        MXOAddListenerFn add = (MXOAddListenerFn)dlsym(RTLD_DEFAULT, "AudioObjectAddPropertyListenerBlock");
+        MXBPropAddress a = {'goin', 'glob', 0};
+        OSStatus r = add ? add(dev, &a, mxoQ, ^(uint32_t n, const MXBPropAddress *addrs) { @autoreleasepool { mxoSpeakerTick(); } }) : -1;
+        if (r == 0) [watched addObject:@(dev)];
+        blog(@"OUTPUTS speaker dev=%u start/stop listener %@ (running %d)", dev, r == 0 ? @"on" : [NSString stringWithFormat:@"FAILED %d", (int)r], mxoSpeakerRunning());
+        mxoSpeakerTick();
+    });
 }
 static void mxOutputsInstall(const MXImage *im) {
     static dispatch_queue_t q;
@@ -194,10 +211,8 @@ static void mxOutputsInstall(const MXImage *im) {
     notify_get_state(chk, &v0);
     if (v0) dispatch_sync(q, ^{ mxoReadVolume(chk); });
     mxoQ = q;
-    mxoTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q); // static: releasing a resumed source cancels it
-    mxoSetTickRate(NO);
-    dispatch_source_set_event_handler(mxoTimer, ^{ @autoreleasepool { mxoSpeakerTick(); } });
-    dispatch_resume(mxoTimer);
+    mxbOnSpeakerDevice = mxoWatchSpeaker;
+    if (atomic_load(&mxbSpkDev)) mxoWatchSpeaker(atomic_load(&mxbSpkDev)); // wrapped before this ran
     unlink(OUTREADY);
     if (access(MIXDIR "outputs.off", F_OK) == 0) { blog(@"OUTPUTS off (outputs.off)"); return; }
     Class c = objc_getClass("MXCoreSession");

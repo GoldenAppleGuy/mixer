@@ -177,6 +177,10 @@ static __attribute__((unused)) void mxBoostSetSpeakerGain(float g) {
     atomic_store(&mxbSpkGain, b);
 }
 static __attribute__((unused)) uint64_t mxBoostSpeakerFrames(void) { return atomic_load(&mxbSpkFrames); }
+// The iPhone Speaker output's device, once wrapped (0 = not yet), and who wants to hear about it (Outputs.h: it
+// watches the device start and stop instead of polling the frame count).
+static _Atomic uint32_t mxbSpkDev;
+static void (*mxbOnSpeakerDevice)(uint32_t dev);
 // the speaker output's volume, ramped across the buffer (no clicks)
 static void mxbSpeakerGain(MXBRecord *rec, AudioBufferList *out) {
     uint32_t frames;
@@ -387,6 +391,10 @@ static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *cl
     mxbStoreF(&rec->minLim, 1.0f);
     @synchronized (mxbLock) { [mxbRecs addObject:[NSValue valueWithPointer:rec]]; }
     blog(@"BOOST wrap dev=%u kind=media uid=%@ name=%@ format=%@", dev, uid, name ?: @"?", format);
+    if (rec->speaker && atomic_exchange(&mxbSpkDev, dev) != dev && mxbOnSpeakerDevice) {
+        void (*cb)(uint32_t) = mxbOnSpeakerDevice;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ cb(dev); }); // not inside the HAL's call
+    }
     OSStatus made = ((MXBCreateFn)mxbOrigCreate)(dev, mxbIOProc, rec, outID);
     // the first limited output: have the volumes applied again, now that levels above 100% are allowed
     if (made == 0 && !mxbSpeakerOnly && !atomic_exchange(&mxbAttached, true))
