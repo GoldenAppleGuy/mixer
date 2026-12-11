@@ -175,6 +175,35 @@ static NSMutableDictionary<NSValue *, NSNumber *> *duckedLevel, *duckedPlaying;
 static NSDictionary *volumes;
 static NSDate *lastReapply;
 static NSData *lastListData;
+// The levels Mixer holds, readable from any thread. mediaserverd doesn't know a duck is Mixer's: when it re-evaluates
+// ducking it sends the app an Unduck mid-playback (seen on iOS 15 every few minutes, app solo) and the app jumps to
+// full volume until Mixer ducks it again. mx_post turns iOS's Duck/Unduck for a held session into Mixer's level.
+static NSMutableDictionary<NSValue *, NSNumber *> *heldLevel;
+static NSObject *heldLock;
+static PostCmdFn orig_post;
+static int mx_post(void *session, int cmd, CFStringRef client, CFTypeRef status, CFNumberRef duckVolume, CFNumberRef fadeDuration) {
+    if (session && (cmd == 2 || cmd == 3) && heldLock) {
+        @try {
+            NSNumber *held;
+            @synchronized(heldLock) { held = heldLevel[[NSValue valueWithPointer:session]]; }
+            if (held) {
+                float mine = held.floatValue, theirs = 1.0f, level = mine;
+                if (cmd == 2 && duckVolume) { CFNumberGetValue(duckVolume, kCFNumberFloat32Type, &theirs); level = mine * theirs; }
+                plog(@"VOL %@ from iOS for %@: sent as Duck %.2f (Mixer %.2f)", cmd == 3 ? @"Unduck" : [NSString stringWithFormat:@"Duck %.2f", theirs],
+                     describe(session), level, mine);
+                CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &level);
+                int r = orig_post(session, 2, client, status, vn, fadeDuration);
+                CFRelease(vn);
+                return r;
+            }
+        } @catch (NSException *e) {}
+    }
+    return orig_post(session, cmd, client, status, duckVolume, fadeDuration);
+}
+static void setHeld(NSValue *key, NSNumber *level) {
+    if (!heldLock) return;
+    @synchronized(heldLock) { heldLevel[key] = level; }
+}
 static BOOL listPending;
 
 static void loadVolumes(void) {
@@ -198,7 +227,9 @@ static void applyVolume(void *s, NSValue *key, float target, BOOL playing, BOOL 
         CFRelease(vn); CFRelease(fn);
         if (changed) plog(@"VOL duck %@ -> %.2f (r %d)", describe(s), target, r);
         duckedLevel[key] = @(target);
+        setHeld(key, @(target));
     } else if (had) {
+        setHeld(key, nil); // before the Unduck below, so it passes through
         float fade = 0.15f;
         CFNumberRef fn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &fade);
         int r = postCmd(s, 3, client, NULL, NULL, fn);
@@ -222,6 +253,7 @@ static void writeSessionList(void) {
         // drop sessions iOS has let go of (we hold the only reference) or whose app is gone
         if (CFGetRetainCount((CFTypeRef)s) <= 1 || pid <= 0 || (kill(pid, 0) != 0 && errno != EPERM)) {
             [tracked removeObject:key];
+            setHeld(key, nil);
             [duckedLevel removeObjectForKey:key];
             [duckedPlaying removeObjectForKey:key];
             CFRelease((CFTypeRef)s);
@@ -318,6 +350,14 @@ static long mx_setPlaying(void *s, int playing) {
         if (switchOn(@"vol.off")) plog(@"volume off (vol.off)");
         else if (!post) plog(@"CMSUtility_PostInterruptionCommandNotification not found: volume off");
         else if ((postCmd = (PostCmdFn)mxSign(post))) {
+            if (!switchOn(@"keepduck.off")) {
+                heldLevel = [NSMutableDictionary dictionary];
+                heldLock = [NSObject new];
+                MSHookFunction((void *)postCmd, (void *)mx_post, (void **)&orig_post);
+                if (orig_post) postCmd = orig_post; // Mixer's own commands go straight through
+                else heldLock = nil;
+                plog(@"volume: iOS Duck/Unduck for held sessions keeps Mixer's level %@", orig_post ? @"on" : @"FAILED");
+            }
             dispatch_sync(listq, ^{ loadVolumes(); });
             int tok;
             notify_register_dispatch("com.goldenappleguy.mixer.audio.volumes", &tok, listq, ^(int t) {

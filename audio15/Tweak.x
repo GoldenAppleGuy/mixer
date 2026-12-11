@@ -192,6 +192,38 @@ static NSMapTable *duckedLevel; // weak session -> NSNumber level we last sent
 static NSMapTable *duckedPlaying; // weak session -> NSNumber playing when we last sent
 static NSDictionary *volumes;
 static NSDate *lastReapply;
+// The levels Mixer holds, readable from any thread: iOS 15 has no ducking source, so mediaserverd doesn't know the duck
+// is Mixer's. When it re-evaluates ducking (a new audio queue at a track change, a buffering restart...) it sends the
+// app an Unduck, and the app jumps to full volume until Mixer ducks it again. mx_post turns those into Mixer's level.
+static NSMapTable *heldLevel; // weak session -> NSNumber
+static NSObject *heldLock;
+static PostCmdFn orig_post;
+static int mx_post(void *session, int cmd, CFStringRef client, CFTypeRef status, CFNumberRef duckVolume,
+                   CFNumberRef fadeDuration, CFTypeRef reason, CFTypeRef interruptorBundleID) {
+    if (session && (cmd == 2 || cmd == 3) && heldLock) {
+        @try {
+            NSNumber *held;
+            @synchronized(heldLock) { held = [heldLevel objectForKey:(__bridge id)session]; }
+            if (held) {
+                float mine = held.floatValue, theirs = 1.0f, level = mine;
+                if (cmd == 2 && duckVolume) { CFNumberGetValue(duckVolume, kCFNumberFloat32Type, &theirs); level = mine * theirs; }
+                Dl_info di = {0};
+                dladdr(__builtin_return_address(0), &di);
+                plog(@"VOL %@ from iOS (%s) for %@: sent as Duck %.2f (Mixer %.2f)", cmd == 3 ? @"Unduck" : [NSString stringWithFormat:@"Duck %.2f", theirs],
+                     di.dli_sname ?: "?", describe((__bridge id)session), level, mine);
+                CFNumberRef vn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &level);
+                int r = orig_post(session, 2, client, status, vn, fadeDuration, reason, interruptorBundleID);
+                CFRelease(vn);
+                return r;
+            }
+        } @catch (NSException *e) {}
+    }
+    return orig_post(session, cmd, client, status, duckVolume, fadeDuration, reason, interruptorBundleID);
+}
+static void setHeld(id s, NSNumber *level) {
+    if (!heldLock) return;
+    @synchronized(heldLock) { if (level) [heldLevel setObject:level forKey:s]; else [heldLevel removeObjectForKey:s]; }
+}
 
 static void loadVolumes(void) {
     volumes = [NSDictionary dictionaryWithContentsOfFile:[logDir stringByAppendingPathComponent:@"volumes.plist"]] ?: @{};
@@ -228,7 +260,9 @@ static void applyVolume(id s, float target, BOOL playing, BOOL force) {
             plog(@"VOL duck %@ -> %.2f (r %d)", describe(s), target, r);
         [duckedLevel setObject:@(target) forKey:s];
         [duckedPlaying setObject:@(playing) forKey:s];
+        setHeld(s, @(target));
     } else if (had) {
+        setHeld(s, nil); // before the Unduck below, so it passes through
         float fade = 0.15f;
         CFNumberRef fn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloat32Type, &fade);
         NSString *client = str(s, "clientName");
@@ -370,6 +404,15 @@ static void trackAndKick(id s, BOOL keep) {
             else if (!pf) plog(@"volume: CMSUtility_PostInterruptionCommandNotification not found, volume off");
             else {
                 postCmd = (PostCmdFn)mxSign(pf);
+                // iOS's own Duck/Unduck for a session Mixer holds below or above 100% keeps Mixer's level
+                if (access([logDir stringByAppendingPathComponent:@"keepduck.off"].UTF8String, F_OK) != 0) {
+                    heldLevel = [NSMapTable weakToStrongObjectsMapTable];
+                    heldLock = [NSObject new];
+                    MSHookFunction((void *)postCmd, (void *)mx_post, (void **)&orig_post);
+                    if (orig_post) postCmd = orig_post; // Mixer's own commands go straight through
+                    else heldLock = nil;
+                    plog(@"volume: iOS Duck/Unduck for held sessions keeps Mixer's level %@", orig_post ? @"on" : @"FAILED");
+                }
                 duckedLevel = [NSMapTable weakToStrongObjectsMapTable];
                 duckedPlaying = [NSMapTable weakToStrongObjectsMapTable];
                 dispatch_sync(listq, ^{ loadVolumes(); });
