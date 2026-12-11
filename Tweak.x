@@ -19,6 +19,7 @@
 #define LOGPATH STATEDIR "/mixer.log"
 #define OFFPATH STATEDIR "/all.off"
 #define OVERRIDEOFF STATEDIR "/override.off" // exists = don't ask iOS to treat the swiped-to app as Now Playing
+#define WEBPAGESOFF STATEDIR "/webpages.off" // exists = web audio gets no page of its own (only the Now Playing page)
 #define REALSTATEOFF STATEDIR "/realstate.off" // exists = show what MediaRemote says instead of the app's own state
 #define DIRECTOFF STATEDIR "/direct.off" // exists = let Apple send presses for swiped-to pages
 #define REALPATHON STATEDIR "/realpath.on" // exists = point the selected page at the app's real player path
@@ -41,6 +42,7 @@ extern NSString *kMRMediaRemoteActivePlayerPathsDidChange;
 typedef void (^MRStateBlock)(unsigned int state);
 static void (*pGetPlaybackStateForPlayer)(id path, dispatch_queue_t queue, MRStateBlock block);
 static void (*pGetNowPlayingInfo)(dispatch_queue_t queue, void (^block)(id info));
+static void (*pGetNowPlayingInfoForPlayer)(id path, dispatch_queue_t queue, void (^block)(id info)); // one player's info
 typedef void (^MRResultBlock)(id result);
 static Boolean (*pSendCommand)(unsigned int cmd, NSDictionary *opts);
 static void (*pSetElapsedTime)(double elapsed); // mixer seek (to the Now Playing app)
@@ -327,6 +329,60 @@ static NSString *bundleForNPPID(int pid) {
     }
     return nil;
 }
+// Files one MediaRemote info dictionary under an app: progress, artwork and title. Main thread.
+static void msFileNPInfo(NSString *b, NSDictionary *inf, NSString *why) {
+    if (!b.length || !inf) return;
+    NSString *title = inf[@"title"] ?: inf[@"kMRMediaRemoteNowPlayingInfoTitle"];
+    NSString *artist = inf[@"artist"] ?: inf[@"kMRMediaRemoteNowPlayingInfoArtist"];
+    if (![title isKindOfClass:NSString.class] || !title.length) return;
+    if (!npMetaByBundle) npMetaByBundle = [NSMutableDictionary dictionary];
+    NSNumber *el = inf[@"kMRMediaRemoteNowPlayingInfoElapsedTime"], *du = inf[@"kMRMediaRemoteNowPlayingInfoDuration"];
+    NSNumber *rt = inf[@"kMRMediaRemoteNowPlayingInfoPlaybackRate"];
+    NSDate *ts = inf[@"kMRMediaRemoteNowPlayingInfoTimestamp"];
+    if ([du isKindOfClass:NSNumber.class] && du.doubleValue > 0) {
+        if (!npProgByBundle) npProgByBundle = [NSMutableDictionary dictionary];
+        npProgByBundle[b] = @{@"elapsed": [el isKindOfClass:NSNumber.class] ? el : @0, @"duration": du,
+                              @"at": @([ts isKindOfClass:NSDate.class] ? ts.timeIntervalSince1970 : NSDate.date.timeIntervalSince1970),
+                              @"rate": [rt isKindOfClass:NSNumber.class] ? rt : @0};
+    }
+    NSData *art = inf[@"kMRMediaRemoteNowPlayingInfoArtworkData"] ?: inf[@"artworkData"];
+    if ([art isKindOfClass:NSData.class] && art.length) {
+        if (!npArtByBundle) npArtByBundle = [NSMutableDictionary dictionary];
+        npArtByBundle[b] = art;
+    }
+    NSDictionary *meta = @{@"title": title, @"artist": [artist isKindOfClass:NSString.class] ? artist : @""};
+    if (![npMetaByBundle[b] isEqualToDictionary:meta]) {
+        npMetaByBundle[b] = meta;
+        mslog(@"NP meta %@ (%@): %@ — %@", b, why, title, meta[@"artist"]);
+    }
+}
+// Web audio pages: a browser's page reads its own WebKit player's info (title, artwork, progress), whether
+// or not it is Now Playing. Main thread; at most once a second per browser.
+static void msRefreshWebInfo(NSDictionary *item) {
+    NSString *b = item[@"bundleID"];
+    if (![item[@"web"] boolValue] || !b.length || !pGetNowPlayingInfoForPlayer || !pGetLocalOrigin) return;
+    static NSMutableDictionary *at;
+    if (!at) at = [NSMutableDictionary dictionary];
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - [at[b] doubleValue] < 1) return;
+    at[b] = @(now);
+    Class cls = objc_getClass("MRPlayerPath");
+    id path = nil;
+    @try { path = cls ? [[cls alloc] initWithOrigin:pGetLocalOrigin() client:item[@"client"] player:item[@"player"]] : nil; }
+    @catch (NSException *e) { return; }
+    if (!path) return;
+    pGetNowPlayingInfoForPlayer(path, mrq, ^(id info) {
+        NSDictionary *inf = [info isKindOfClass:NSDictionary.class] ? [info copy] : nil;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            msFileNPInfo(b, inf, @"web player");
+            if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
+        });
+    });
+}
+static BOOL msIsWebPage(NSString *b) {
+    for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) return [item[@"web"] boolValue];
+    return NO;
+}
 static void refreshNPInfo(void) {
     NSTimeInterval now = NSDate.date.timeIntervalSince1970;
     if (now - npInfoAt < 1) return;
@@ -550,8 +606,10 @@ static uint64_t appState(NSString *bundle) {
     notify_get_state(t.intValue, &v);
     return v;
 }
+static BOOL msIsWebPage(NSString *b);
 static void applyOverride(NSString *bundle) {
     if (!pSetOverriddenNowPlayingApplication) return;
+    if (bundle && msIsWebPage(bundle)) return; // its commands go to its own WebKit player
     if (bundle && access(OVERRIDEOFF, F_OK) == 0) bundle = nil;
     if ((bundle == overriddenBundle) || [bundle isEqualToString:overriddenBundle]) return;
     @try {
@@ -1013,6 +1071,10 @@ static void soloEvaluate(void) {
             int pid = [s[@"pid"] intValue];
             if (pid > 0 && kill(pid, 0) != 0 && errno != EPERM) continue;
             if ([s[@"playing"] boolValue] || !sp[d]) sp[d] = @([s[@"playing"] boolValue]);
+            if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
+                NSString *host = webkitParentByPID[@(pid)] ?: s[@"host"];
+                if ([host isKindOfClass:NSString.class] && host.length && ([s[@"playing"] boolValue] || !sp[host])) sp[host] = @([s[@"playing"] boolValue]);
+            }
         }
         sessionPlaying = [sp copy];
     }
@@ -1195,6 +1257,17 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
     NSMutableArray *sorted = [[items sortedArrayUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
         return [a[@"pid"] compare:b[@"pid"]];
     }] mutableCopy];
+    // a browser can have several WebKit clients (a GPU process per profile, an old one still listed): one page,
+    // the newest; and an app that is also a client of its own keeps that page
+    {
+        NSMutableSet *seen = [NSMutableSet set];
+        for (NSDictionary *item in sorted) if (![item[@"web"] boolValue]) [seen addObject:item[@"bundleID"]];
+        for (NSInteger i = (NSInteger)sorted.count - 1; i >= 0; i--) {
+            if (![sorted[i][@"web"] boolValue]) continue;
+            if ([seen containsObject:sorted[i][@"bundleID"]]) [sorted removeObjectAtIndex:i];
+            else [seen addObject:sorted[i][@"bundleID"]];
+        }
+    }
     // MediaRemote remembers clients long after they go idle, which is where dead "not playing"
     // pages come from. An app earns a page only while it is playing per its own published state,
     // or still holds a live audio session (paused-but-resumable). The real Now Playing app is
@@ -1205,10 +1278,14 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
     NSMutableSet *playingPlayers = [NSMutableSet set];
     for (NSDictionary *s in liveSessions) {
         if (!s[@"displayID"] || !msPidAlive([s[@"pid"] intValue])) continue;
-        [live addObject:s[@"displayID"]];
-        if ([s[@"category"] isEqual:@"MediaPlayback"] && ![s[@"mixes"] boolValue]) {
-            [livePlayers addObject:s[@"displayID"]];
-            if ([s[@"playing"] boolValue]) [playingPlayers addObject:s[@"displayID"]];
+        // web audio counts for its browser too (the browser's page)
+        NSString *host = [s[@"displayID"] isEqualToString:@"com.apple.WebKit.GPU"] ? (excludedParents[@([s[@"pid"] intValue])] ?: s[@"host"]) : nil;
+        for (NSString *k in host.length ? @[s[@"displayID"], host] : @[s[@"displayID"]]) {
+            [live addObject:k];
+            if ([s[@"category"] isEqual:@"MediaPlayback"] && ![s[@"mixes"] boolValue]) {
+                [livePlayers addObject:k];
+                if ([s[@"playing"] boolValue]) [playingPlayers addObject:k];
+            }
         }
     }
     for (NSInteger i = (NSInteger)sorted.count - 1; i >= 0; i--) {
@@ -1243,6 +1320,15 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
     }
     NSDictionary *nowItem = nil;
     for (NSDictionary *item in sorted) if ([item[@"pid"] intValue] == nowPID) { nowItem = item; break; }
+    if (!nowItem && nowPID > 0) // web audio Now Playing: the pid may be the browser's (main thread: SpringBoard's app list)
+        for (NSDictionary *item in sorted) {
+            if (![item[@"web"] boolValue]) continue;
+            __block int bp = 0;
+            NSString *wb = item[@"bundleID"];
+            if (NSThread.isMainThread) bp = msRunningPID(wb);
+            else dispatch_sync(dispatch_get_main_queue(), ^{ bp = msRunningPID(wb); });
+            if (bp == nowPID) { nowItem = item; break; }
+        }
     if (nowItem) {
         [sorted removeObject:nowItem];
         [sorted insertObject:nowItem atIndex:0];
@@ -1284,6 +1370,11 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
         // after the pin (17:25 vs 17:34), and the stock page flashed the pinned app first.
         if (!head && npPin && [overriddenBundle isEqualToString:npPin])
             for (NSDictionary *item in sorted) if ([item[@"bundleID"] isEqualToString:npPin]) { head = item; break; }
+        // pinned web audio ("com.apple.WebKit.GPU"): the browser page that is playing, else the first one
+        if (!head && [npPin isEqualToString:@"com.apple.WebKit.GPU"] && [overriddenBundle isEqualToString:npPin]) {
+            for (NSDictionary *item in sorted) if ([item[@"web"] boolValue] && [sessionPlaying[item[@"bundleID"]] boolValue]) { head = item; break; }
+            if (!head) for (NSDictionary *item in sorted) if ([item[@"web"] boolValue]) { head = item; break; }
+        }
         if (!head) for (NSDictionary *item in sorted) if (baseNowPlaying && [item[@"bundleID"] isEqualToString:baseNowPlaying]) { head = item; break; }
         if (!head && !overriddenBundle) head = nowItem;
         if (!head && ((baseNowPlayingKnown && !baseNowPlaying) || (!nowItem && !overriddenBundle) || baseNowPlaying)) {
@@ -1306,7 +1397,7 @@ static void finalizeList(NSArray *items, int nowPID, NSDictionary *excludedParen
         [ordered addObjectsFromArray:rest];
         for (NSDictionary *item in ordered) if ([item[@"bundleID"] isEqualToString:@"com.apple.Music"]) { msMusicWatchStart(); break; }
         for (NSUInteger i = 0; i < ordered.count; i++) {
-            if (![ordered[i][@"service"] boolValue]) continue;
+            if (![ordered[i][@"service"] boolValue] && ![ordered[i][@"web"] boolValue]) continue;
             NSMutableDictionary *named = [ordered[i] mutableCopy];
             named[@"displayName"] = msAppName(named[@"bundleID"]); // SpringBoard's app list: main thread only
             ordered[i] = named;
@@ -1412,8 +1503,11 @@ static void refreshAppList(void) {
                         bundle = parent;
                         display = nil;
                     }
+                    BOOL web = NO;
                     if (!bundle.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"] || (parent.length && !service)) {
                         if (parent.length && pid > 0) excludedParents[@(pid)] = parent;
+                        // web audio with a known browser: a page of its own, as the browser (its WebKit player)
+                        web = parent.length && pid > 0 && ![parent isEqualToString:@"com.apple.SafariViewService"] && access(WEBPAGESOFF, F_OK) != 0;
                         if (pid > 0 && (parent.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"])) webClients[@(pid)] = client;
                         if (bundle.length) mslog(@"excluded %@ parent=%@", bundle, parent ?: @"");
                         static BOOL pidMapLogged;
@@ -1421,7 +1515,9 @@ static void refreshAppList(void) {
                             pidMapLogged = YES;
                             mslog(@"np pidmap client=%d nowpid=%d parent=%@", pid, nowPID, parent);
                         }
-                        continue;
+                        if (!web) continue;
+                        bundle = parent;
+                        display = nil;
                     }
                     pending++;
                     pGetPlayersForClient(client, origin, mrq, ^(NSArray *players) {
@@ -1432,6 +1528,7 @@ static void refreshAppList(void) {
                                 if (playerID.length) {
                                     NSMutableDictionary *item = [@{@"bundleID": bundle, @"playerID": playerID, @"pid": @(pid), @"displayName": display ?: bundle, @"client": client, @"player": player} mutableCopy];
                                     if (service) item[@"service"] = @YES;
+                                    if (web) item[@"web"] = @YES;
                                     [items addObject:item];
                                 } else mslog(@"excluded %@ no player identifier", bundle);
                             } else mslog(@"excluded %@ no player", bundle);
@@ -3284,8 +3381,9 @@ static NSString *msAppName(NSString *bundle) {
         // (iOS 15 reports the WebKit process; its host app is stockOwnerBundle). It gets a page with the host
         // app's name and Now Playing info; its commands go to whatever is Now Playing.
         NSString *infoID = b;
+        msRefreshWebInfo(item);
         if ([b isEqualToString:@"__stock"]) {
-            if (!stockOwnerBundle.length || msHidden(stockOwnerBundle)) continue;
+            if (!stockOwnerBundle.length || msHidden(stockOwnerBundle) || msIsWebPage(stockOwnerBundle)) continue;
             infoID = stockOwnerBundle;
         } else if ([b hasPrefix:@"__"] || msHidden(b)) continue;
         NSMutableDictionary *p = [NSMutableDictionary dictionary];
@@ -3535,6 +3633,21 @@ static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
         soloSuppressUntil[b] = @(NSDate.date.timeIntervalSince1970 + 10);
     }
     id path = realPathFor(b);
+    if (msIsWebPage(b)) {
+        int webPid = 0;
+        for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) { webPid = [item[@"pid"] intValue]; break; }
+        if (pSendCommandToPlayer && msWebAddressedSend(cmd, webPid)) return; // iOS 14
+        if (path) {
+            NSTimeInterval t0 = NSDate.date.timeIntervalSince1970;
+            pSendCommandToPlayerWithResult(cmd, msSkipOptions(cmd, b), path, 0, mrq, ^(id r) {
+                id err = [r respondsToSelector:@selector(sendError)] ? [r sendError] : nil;
+                mslog(@"MODULE cmd %u to %@ (web player): answer after %.2fs error %@", cmd, b, NSDate.date.timeIntervalSince1970 - t0, err);
+            });
+            return;
+        }
+        mslog(@"MODULE cmd %u to %@ (web): no player path", cmd, b);
+        return;
+    }
     BOOL isNP = [overriddenBundle isEqualToString:b] || (!overriddenBundle && [baseNowPlaying isEqualToString:b]);
     void (^fire)(void) = ^{
         NSTimeInterval t0 = NSDate.date.timeIntervalSince1970;
@@ -3865,6 +3978,7 @@ static void resolveMediaRemote(void) {
     pClientGetProcessIdentifier = (typeof(pClientGetProcessIdentifier))dlsym(h, "MRNowPlayingClientGetProcessIdentifier");
     pPlayerGetIdentifier = (typeof(pPlayerGetIdentifier))dlsym(h, "MRNowPlayingPlayerGetIdentifier");
     pGetPlaybackStateForPlayer = (typeof(pGetPlaybackStateForPlayer))dlsym(h, "MRMediaRemoteGetPlaybackStateForPlayer");
+    pGetNowPlayingInfoForPlayer = (typeof(pGetNowPlayingInfoForPlayer))dlsym(h, "MRMediaRemoteGetNowPlayingInfoForPlayer");
     pGetNowPlayingInfo = (typeof(pGetNowPlayingInfo))dlsym(h, "MRMediaRemoteGetNowPlayingInfo");
     pSendCommandToPlayerWithResult = (typeof(pSendCommandToPlayerWithResult))dlsym(h, "MRMediaRemoteSendCommandToPlayerWithResult");
     // iOS 14 has no ...WithResult, only MRMediaRemoteSendCommandToPlayer (same arguments, the
