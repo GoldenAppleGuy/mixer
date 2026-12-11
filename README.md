@@ -48,7 +48,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **Release**: how fast it recovers after a peak, 10 to 500 ms (default 80). Shorter is louder but can pump.
 - **Hold**: how long it waits before recovering, 0 to 50 ms (default 5). Longer sounds steadier.
 - **Loudness**: rounds off peaks before the limiter, 0 to 100% (default 50). Higher is louder and fuller; lower is cleaner.
-- **iOS 14, 15 and 17 or later**: on iOS 16 the volume mixer stays at 100%.
+- **iOS 14 and later**. Untested on iOS 16: if no output can be limited there, volumes stay at 100%.
 
 ### Solo button
 
@@ -88,7 +88,7 @@ mixerctl enabled [on|off|toggle]
 mixerctl status | playing | last
 ```
 
-`<app>` is an app's name or bundle ID. Volumes above 100 need Volume Boost on (not available on iOS 16).
+`<app>` is an app's name or bundle ID. Volumes above 100 need Volume Boost on.
 
 ## Requirements
 

@@ -238,11 +238,6 @@ static void MSRegisterSelectedFirstListController(void) {
         _chosenRows = matching(@"dependsOn", @"MixMode");
         PSSpecifier *mode = matching(@"key", @"MixMode").firstObject;
         if (!(mode && [[self readPreferenceValue:mode] boolValue])) [specifiers removeObjectsInArray:_chosenRows];
-        if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion == 16) { // no boost there
-            [specifiers removeObjectsInArray:[specifiers filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(PSSpecifier *specifier, NSDictionary *bindings) {
-                return [[specifier propertyForKey:@"boost"] boolValue];
-            }]]];
-        }
         PSSpecifier *ccGroup = matching(@"id", @"ControlCenterGroup").firstObject;
         NSString *footer = MSPlayerModuleFooter();
         if (ccGroup && footer) [ccGroup setProperty:footer forKey:@"footerText"];

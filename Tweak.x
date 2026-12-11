@@ -1664,8 +1664,8 @@ static void msSyncServiceVolumeFile(void) {
 // Volume boost (iOS 14, 15 and 17+): per-app volumes up to MaxBoost. Off by default; without it nothing above 100% is written.
 static BOOL msVolumeBoost(void) { return [msPref(@"VolumeBoost") boolValue]; }
 static double msMaxBoost(void) { return [msPref(@"MaxBoost") integerValue] == 150 ? 1.5 : 2.0; }
-// iOS 14, 15 and 17+ have a boost engine; iOS 16 hasn't been tried
-static BOOL msBoostSupported(void) { return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion != 16; }
+// every supported iOS has a boost engine (iOS 16 runs MixerAudio15's); levels stay at 100% until the limiter has an output
+static BOOL msBoostSupported(void) { return YES; }
 static double msVolumeTop(void) { return msBoostSupported() && msVolumeBoost() ? msMaxBoost() : 1.0; }
 
 static void mixerWriteVolumeKeys(NSArray *keys, float v) {
