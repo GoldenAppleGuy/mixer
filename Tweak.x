@@ -1817,6 +1817,7 @@ static NSString *msRouteSymbol(void) {
 // per-app output: the app this button picks an output for (a mixer row), or a block that gives it (Mixer Player)
 @property (nonatomic, copy) NSString *app;
 @property (nonatomic, copy) NSString *(^appProvider)(void);
+@property (nonatomic) BOOL isMixerGlyph; // made with another symbol (Mixer Player's mixer button): not an output glyph
 @end
 @implementation MSOutputButton
 + (instancetype)buttonWithSize:(CGFloat)size { return [self buttonWithSize:size plain:NO]; }
@@ -1843,6 +1844,11 @@ static NSString *msRouteSymbol(void) {
     [b setImage:[UIImage systemImageNamed:symbol ?: @"airplayaudio" withConfiguration:cfg] forState:UIControlStateNormal];
     b.tintColor = UIColor.whiteColor;
     b.accessibilityLabel = symbol ? @"Volume Mixer" : @"Output";
+    b.isMixerGlyph = symbol != nil;
+    if (!symbol) {
+        [NSNotificationCenter.defaultCenter addObserver:b selector:@selector(routeChanged) name:AVAudioSessionRouteChangeNotification object:nil];
+        [b refreshGlyph];
+    }
     static dispatch_once_t once;
     dispatch_once(&once, ^{ dlopen("/System/Library/Frameworks/AVKit.framework/AVKit", RTLD_NOW); });
     Class rpc = symbol ? Nil : NSClassFromString(@"AVRoutePickerView");
@@ -1928,13 +1934,23 @@ static UIButton *msFindButton(UIView *v) {
     [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[other]]];
     return items;
 }
-// the glyph shows an iPhone while the app plays on the speaker and something else is the phone's output
+// the glyph shows the device the app plays on: an iPhone while the app is on the speaker and something else is
+// the phone's output, otherwise the phone's output itself (AirPods Pro, headphones, car, Apple TV...)
 - (void)refreshGlyph {
+    if (self.isMixerGlyph) return;
     NSString *app = [self currentApp];
     BOOL speaker = app && [msAppOutput(app) isEqualToString:@"speaker"] && !msRouteIsBuiltIn();
+    NSString *sym = speaker ? @"iphone.gen3" : msRouteSymbol();
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:self.glyphSize ?: 18 weight:UIImageSymbolWeightSemibold];
-    [self setImage:[UIImage systemImageNamed:speaker ? @"iphone.gen3" : @"airplayaudio" withConfiguration:cfg] forState:UIControlStateNormal];
+    UIImage *img = [UIImage systemImageNamed:sym withConfiguration:cfg] ?: [UIImage systemImageNamed:@"airplayaudio" withConfiguration:cfg];
+    [self setImage:img forState:UIControlStateNormal];
 }
+- (void)routeChanged { dispatch_async(dispatch_get_main_queue(), ^{ [self refreshGlyph]; }); }
+- (void)didMoveToWindow {
+    [super didMoveToWindow];
+    if (self.window) [self refreshGlyph]; // the route may have changed while it was off screen
+}
+- (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 - (void)tapped {
     if (self.showsMenuAsPrimaryAction) return; // the menu handles it
     [self openPicker];
