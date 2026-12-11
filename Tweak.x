@@ -89,6 +89,14 @@ static NSArray<NSDictionary *> *appList;
 static BOOL msStarted; // set once %ctor got through its checks (guards refreshAppList)
 static BOOL ccVisible;
 static NSMutableDictionary *pressedState; // bundle -> @[@(1 playing|2 paused), @(time)] from the last press
+static NSMutableArray<NSString *> *msGroupPaused; // the apps the last universal pause paused, resumed together
+static NSString *msSingleAnchor; // after a single-app tap, the one app universal play/pause acts on
+static BOOL msInFanOut; // main queue: the fan-out's own sends must not break the group they belong to
+static void msGroupBreak(NSString *b) {
+    if (msInFanOut) return;
+    msGroupPaused = nil;
+    if (b.length) msSingleAnchor = [b copy];
+}
 static NSDictionary *sessionPlaying;
 static NSString *ccHead; // page 0 app for this Control Center opening (captured once, cleared on close)
 static NSString *baseNowPlaying;
@@ -3308,6 +3316,7 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
     NSUInteger idx = btn.tag - 1;
     if (idx >= self.rowsData.count) return;
     NSString *d = self.rowsData[idx][@"displayID"];
+    msGroupBreak(d); // a tap on one row breaks any universal group (see msPlaybackAll)
     static BOOL inFlight;
     if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
         if (inFlight) { mslog(@"MIXER web toggle dropped: busy"); return; }
@@ -3693,10 +3702,17 @@ static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
 + (void)send:(unsigned int)cmd toApp:(NSString *)b {
     msMarkPress();
     if (!b.length) return;
+    if (cmd <= 2) msGroupBreak(b); // a single-app press (screen page or named command) breaks the universal group
     // the last-played page (nothing is playing): play goes to the app by bundle ID, launching it if closed
     BOOL listed = NO;
     for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) { listed = YES; break; }
-    if (!listed && cmd == 1) { mslog(@"MODULE pause for %@: no player page, nothing to pause", b); return; }
+    // A pause must never start an app: the last-played branches below turn a play/pause/toggle press into
+    // play, which suits that page's only button but not a pause that arrives once the app's page is gone.
+    // Other unlisted bundles still fall through: a hidden app's session has no page but is pausable.
+    if (cmd == 1 && !listed && [[self lastPlayed][@"bundleID"] isEqualToString:b]) {
+        mslog(@"MODULE pause %@ ignored: no player page", b);
+        return;
+    }
     if (!listed && [[self lastPlayed][@"bundleID"] isEqualToString:b] && pSendCommandToApp && ![b hasPrefix:@"com.apple."]) {
         // Another maker's app: iOS's launch-for-playback can't start most of them and plays Apple Music
         // instead (seen with Plexamp). Start the app in the background here and send play once it is up.
@@ -3914,6 +3930,108 @@ static NSString *msNameOf(NSString *b) {
 }
 static NSString *msPercent(double v) { return [NSString stringWithFormat:@"%ld%%", lround(v * 100)]; }
 
+// mixerctl with no app acts on every player, not only Now Playing: the page list plus any playing audio
+// session without a page (a hidden app). Sessions are joined to pages by pid, because an app's player can
+// report a different bundle than its audio session (Podcast This: PodcastThis.<hash>.unsigned for the
+// player, com.saihgupr.podcastthis for the session); the page's bundle is the one commands can address.
+// Pause targets what is playing, play targets what is paused; an app paused from the iPhone counts as
+// paused, so a pause leaves it alone.
+static NSArray<NSString *> *msCommandTargets(BOOL wantPlaying) {
+    NSMutableDictionary<NSNumber *, NSNumber *> *sessionPlayingByPID = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSString *> *sessionIDByPID = [NSMutableDictionary dictionary];
+    for (NSDictionary *s in [NSArray arrayWithContentsOfFile:msSessionsPath()]) {
+        NSString *d = s[@"displayID"];
+        if (![d isKindOfClass:NSString.class] || !d.length) continue;
+        if ([s[@"category"] isEqualToString:@"AmbientSound"] || [s[@"mixes"] boolValue]) continue;
+        int pid = [s[@"pid"] intValue];
+        if (pid <= 0 || kill(pid, 0) != 0) continue;
+        sessionPlayingByPID[@(pid)] = @([s[@"playing"] boolValue]);
+        sessionIDByPID[@(pid)] = d;
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *seenPIDs = [NSMutableSet set];
+    for (NSDictionary *item in appList) {
+        NSString *b = item[@"bundleID"];
+        if (![b isKindOfClass:NSString.class] || !b.length) continue;
+        int pid = [item[@"pid"] intValue];
+        if (pid > 0) [seenPIDs addObject:@(pid)];
+        BOOL playing = [MSMediaBridge isPlaying:b] || [sessionPlayingByPID[@(pid)] boolValue];
+        if (playing == wantPlaying) [out addObject:b];
+    }
+    // a playing session with no page is a hidden app; its session ID is the app's bundle, which a command
+    // can address. The shared WebKit process has no bundle of its own (its web audio page is "__stock").
+    if (wantPlaying) {
+        for (NSNumber *pid in sessionPlayingByPID) {
+            if (![sessionPlayingByPID[pid] boolValue] || [seenPIDs containsObject:pid]) continue;
+            NSString *d = sessionIDByPID[pid];
+            if (!d || [d isEqualToString:@"com.apple.WebKit.GPU"]) continue;
+            [out addObject:d];
+        }
+    }
+    return out;
+}
+
+// Universal play/pause (no app named): pause targets what is playing, play resumes what is paused, and
+// toggle pauses when anything is playing. A pause remembers the exact set it paused; the next play/toggle
+// resumes that set. A single-app tap in between (msGroupBreak) replaces the set with that one app, which
+// universal play/pause then acts on alone. Returns NO when there is nothing to act on, so the caller can
+// fall back to its single-app/original send. Runs on the main queue, like msRunCommand.
+static BOOL msPlaybackAll(unsigned int verbCmd, NSString **outMsg) {
+    unsigned int c = verbCmd;
+    NSArray<NSString *> *targets = nil;
+    if (c == 2) { // toggle: pause when anything is playing, otherwise resume below
+        targets = msCommandTargets(YES);
+        if (targets.count) c = 1;
+        else { c = 0; targets = nil; }
+    } else if (c == 1) { // pause: what is playing (msCommandTargets' YES = currently playing)
+        targets = msCommandTargets(YES);
+    }
+    if (c == 1) {
+        if (!targets.count) return NO;
+        msGroupPaused = [targets mutableCopy];
+        msSingleAnchor = targets.count == 1 ? [targets.firstObject copy] : nil;
+    } else { // play, or toggle with nothing playing: resume
+        c = 0;
+        if (msGroupPaused.count) {
+            NSMutableSet<NSString *> *listed = [NSMutableSet set];
+            for (NSDictionary *item in appList) if ([item[@"bundleID"] length]) [listed addObject:item[@"bundleID"]];
+            NSSet<NSString *> *pausedNow = [NSSet setWithArray:msCommandTargets(NO)];
+            NSMutableArray<NSString *> *keep = [NSMutableArray array];
+            for (NSString *b in msGroupPaused)
+                if (![MSMediaBridge isPlaying:b] && ([listed containsObject:b] || [pausedNow containsObject:b])) [keep addObject:b];
+            targets = keep;
+            msGroupPaused = nil; // consumed, even if nothing on the list can resume any more
+        } else if (msSingleAnchor.length) {
+            targets = @[msSingleAnchor];
+        } else {
+            targets = msCommandTargets(NO);
+        }
+        if (!targets.count) return NO;
+    }
+    // a send to an app that isn't Now Playing borrows Now Playing first, so they go one per second
+    for (NSUInteger i = 0; i < targets.count; i++) {
+        NSString *t = targets[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            msInFanOut = YES;
+            [MSMediaBridge send:c toApp:t];
+            msInFanOut = NO;
+        });
+    }
+    if (outMsg) {
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSUInteger i = 0; i < targets.count; i++) {
+            if (i == 3) {
+                [names addObject:[NSString stringWithFormat:@"+%lu", (unsigned long)(targets.count - 3)]];
+                break;
+            }
+            [names addObject:msNameOf(targets[i])];
+        }
+        *outMsg = [NSString stringWithFormat:@"%@ %@", c == 0 ? @"Playing" : @"Paused", [names componentsJoinedByString:@", "]];
+    }
+    mslog(@"UNIVERSAL %@ -> %@", c == 0 ? @"play" : @"pause", [targets componentsJoinedByString:@","]);
+    return YES;
+}
+
 static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     NSString *verb = args.firstObject.lowercaseString ?: @"";
     NSArray *rest = args.count > 1 ? [args subarrayWithRange:NSMakeRange(1, args.count - 1)] : @[];
@@ -3988,6 +4106,13 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     }
     NSDictionary *cmds = @{@"play": @0, @"pause": @1, @"toggle": @2, @"next": @4, @"previous": @5};
     if (cmds[verb]) {
+        unsigned int verbCmd = [cmds[verb] unsignedIntValue];
+        // No app named: universal play/pause over every player (msPlaybackAll); empty there means the
+        // single-app fallbacks below (Now Playing / last played).
+        if (!restText.length && verbCmd <= 2) {
+            NSString *msg = nil;
+            if (msPlaybackAll(verbCmd, &msg)) OK(msg);
+        }
         NSString *b = nil;
         if (restText.length) {
             b = msResolveApp(restText);
@@ -4007,6 +4132,7 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
             }
             if (c == 2) c = webPlaying ? 1 : 0;
             if (c <= 1 && (c == 1) != webPlaying) OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), webPlaying ? @"Playing" : @"Paused"]));
+            msGroupBreak(b); // a named command is a single-app press: it breaks any universal group
             if (![MSMediaBridge sendWeb:c pid:webPid]) FAIL(([NSString stringWithFormat:@"%@ can't be controlled until it plays", msNameOf(b)]));
             NSArray *words = @[@"Playing", @"Paused", @"", @"", @"Next Track", @"Previous Track"];
             OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), c < words.count ? words[c] : @"Sent"]));
@@ -4015,6 +4141,7 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         BOOL listed = NO;
         for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) { listed = YES; break; }
         if (!listed && c == 0 && ![b isEqualToString:[MSMediaBridge lastPlayed][@"bundleID"]]) {
+            msGroupBreak(b); // a named command is a single-app press: it breaks any universal group
             // an app with no player page yet (closed, or open with nothing played): start it the way the
             // last-played page does. Apple's players launch for playback; other apps start in the background.
             if ([b hasPrefix:@"com.apple."] && pSendCommandToApp) pSendCommandToApp(0, NULL, NULL, (__bridge CFStringRef)b, 1, mrq, ^(id unused) {});
@@ -4082,6 +4209,65 @@ static void msHandleCommands(void) {
 // the hooks into Apple's media module (swiping its pages, its play/pause state and presses) were removed:
 // Mixer Player (playermodule/) is the media module now.
 
+// Universal pause/play from elsewhere: a bare MRMediaRemoteSendCommand only reaches the Now Playing app.
+// RemoteCompanion's CLI commands (rc pause / play / playpause) send exactly that, from its RemoteCommand
+// dylib in this same SpringBoard process, so take those calls over and fan them out to every player
+// (msPlaybackAll). RC's handlers ask MRMediaRemoteGetNowPlayingApplicationIsPlaying first and send from
+// its completion block (a tail call, so the send's own return address points into libdispatch, not RC):
+// wrap that completion when RC calls it and flag the send made while it runs. Everything else (Mixer's
+// own sends, other tweaks, RC's other features) passes through. RC sends its pause as a toggle (2) and
+// its playpause as play/pause by the Now Playing app's state, which msPlaybackAll's toggle covers —
+// except that state can say paused while apps are in fact playing, so a bare play that resumes nothing
+// but finds apps playing is read as a toggle in msHookedSendCommand below.
+static Boolean (*msOrigSendCommand)(unsigned int cmd, NSDictionary *opts);
+static _Thread_local BOOL msRCInFlight; // set while an RC is-playing completion block runs, on its thread
+static _Thread_local BOOL msRCAnswerNo; // the is-playing answer RC was just told on that thread
+static NSString *msCallerImage(void *returnAddress) {
+    // arm64e signs the return address (PAC): strip the top bits or dladdr finds nothing
+    uintptr_t p = (uintptr_t)returnAddress & 0x0000FFFFFFFFFFFFULL;
+    Dl_info info;
+    if (!p || !dladdr((void *)p, &info) || !info.dli_fname) return nil;
+    return @(info.dli_fname);
+}
+typedef void (^MRIsPlayingBlock)(Boolean isPlaying);
+static void (*msOrigGetIsPlaying)(dispatch_queue_t queue, MRIsPlayingBlock block);
+static void msHookedGetIsPlaying(dispatch_queue_t queue, MRIsPlayingBlock block) {
+    NSString *img = msCallerImage(__builtin_return_address(0));
+    BOOL fromRC = [img containsString:@"RemoteCommand"] || [img containsString:@"RemoteCompanion"];
+    if (block && fromRC && msOrigGetIsPlaying) {
+        MRIsPlayingBlock orig = [block copy];
+        msOrigGetIsPlaying(queue, ^(Boolean isPlaying) {
+            msRCInFlight = YES;
+            msRCAnswerNo = !isPlaying;
+            orig(isPlaying);
+            msRCInFlight = NO;
+        });
+        return;
+    }
+    if (msOrigGetIsPlaying) msOrigGetIsPlaying(queue, block);
+}
+static Boolean msHookedSendCommand(unsigned int cmd, NSDictionary *opts) {
+    BOOL fromRC = msRCInFlight;
+    BOOL answerNo = msRCAnswerNo;
+    if (cmd <= 2 && (!opts || !opts.count) && fromRC && !msOff()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!msPlaybackAll(cmd, NULL)) {
+                // RC's playpause sends play when Now Playing's is-playing says paused. With apps in
+                // fact playing (and nothing paused to resume), that answer was wrong: read the play
+                // as the toggle it meant and pause every player.
+                if (cmd == 0 && answerNo && msCommandTargets(YES).count && msPlaybackAll(2, NULL)) {
+                    mslog(@"UNIVERSAL bare play with apps playing: read as toggle");
+                } else {
+                    mslog(@"UNIVERSAL no targets for cmd %u, original sent", cmd);
+                    if (msOrigSendCommand) msOrigSendCommand(cmd, opts);
+                }
+            }
+        });
+        return 1;
+    }
+    return msOrigSendCommand ? msOrigSendCommand(cmd, opts) : 0;
+}
+
 static void resolveMediaRemote(void) {
     void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
     if (!h) { mslog(@"MediaRemote dlopen failed"); return; }
@@ -4109,6 +4295,18 @@ static void resolveMediaRemote(void) {
         mslog(@"send: %@", pSendCommandToPlayer ? @"MRMediaRemoteSendCommandToPlayer (no WithResult)" : @"NONE");
     }
     pSendCommand = (typeof(pSendCommand))dlsym(h, "MRMediaRemoteSendCommand");
+    static BOOL sendHooked;
+    if (!sendHooked && pSendCommand) {
+        typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+        MSHookFunction_t hookFn = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+        if (hookFn) {
+            sendHooked = YES;
+            hookFn((void *)pSendCommand, (void *)msHookedSendCommand, (void **)&msOrigSendCommand);
+            void *getIsPlaying = dlsym(h, "MRMediaRemoteGetNowPlayingApplicationIsPlaying");
+            if (getIsPlaying) hookFn(getIsPlaying, (void *)msHookedGetIsPlaying, (void **)&msOrigGetIsPlaying);
+            mslog(@"universal send hook installed (bare RC sends fan out to every player)");
+        } else mslog(@"universal send hook: MSHookFunction missing, bare sends stay single-app");
+    }
     pSetElapsedTime = (typeof(pSetElapsedTime))dlsym(h, "MRMediaRemoteSetElapsedTime");
     pSendCommandToApp = (typeof(pSendCommandToApp))dlsym(h, "MRMediaRemoteSendCommandToApp");
     pSetOverriddenNowPlayingApplication = (typeof(pSetOverriddenNowPlayingApplication))dlsym(h, "MRMediaRemoteSetOverriddenNowPlayingApplication");
