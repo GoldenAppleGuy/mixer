@@ -86,6 +86,8 @@ static dispatch_queue_t mrq;
 static NSArray<NSDictionary *> *appList;
 static BOOL msStarted; // set once %ctor got through its checks (guards refreshAppList)
 static BOOL ccVisible;
+static BOOL msMultiOutput(void);
+static void msDiscoverRoutes(void);
 static NSMutableDictionary *pressedState; // bundle -> @[@(1 playing|2 paused), @(time)] from the last press
 static NSDictionary *sessionPlaying;
 static NSString *ccHead; // page 0 app for this Control Center opening (captured once, cleared on close)
@@ -2045,7 +2047,14 @@ static UIButton *msFindButton(UIView *v) {
     if (@available(iOS 15.0, *)) { // the menu is built each time it opens (uncached deferred element)
         UIDeferredMenuElement *items = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
             MSOutputButton *me = weakSelf;
-            done(me ? [me menuItems] : @[]);
+            if (!me) { done(@[]); return; }
+            // AirPlay devices: discovery starts when Control Center opens; if none is known yet, give it a moment
+            msDiscoverRoutes();
+            if (msAirPlayRoutes().count) { done([me menuItems]); return; }
+            __block BOOL sent = NO;
+            void (^finish)(void) = ^{ if (sent) return; sent = YES; MSOutputButton *m = weakSelf; done(m ? [m menuItems] : @[]); };
+            [msRouting() fetchAvailableRoutesWithCompletionHandler:^(NSArray *r) { dispatch_async(dispatch_get_main_queue(), ^{ if (msAirPlayRoutes().count) finish(); }); }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), finish);
         }];
         self.menu = [UIMenu menuWithTitle:@"" children:@[items]];
     } else return;
@@ -3723,6 +3732,7 @@ static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
 + (void)controlCenterWillPresent {
     mslog(@"MEM cc open %.1f MB", msFootprintMB());
     ccVisible = YES;
+    if (msMultiOutput()) msDiscoverRoutes(); // AirPlay devices for the output menus, ready before one opens
     refreshAppList();
 }
 + (void)controlCenterDidDismiss {
