@@ -1,3 +1,4 @@
+#import <objc/message.h>
 // Output Volume: a Control Center slider that looks like the stock volume slider and sets the volume of
 // one output. Long-press lists the outputs. Phone Speaker sets the speaker gain in Mixer's audiomxd part
 // (notify state "...speaker.volume" = volume 0-1000 plus 1); the route output is the system volume.
@@ -59,6 +60,7 @@ static NSString *const kSysVolNote = @"AVSystemController_SystemVolumeDidChangeN
 @implementation OVViewController {
     CCUIContinuousSliderView *_slider;
     UIStackView *_menu;
+    UIView *_menuPanel; // Control Center's module material behind the output list (expanded only)
     BOOL _expanded;
     BOOL _speakerActive;
     NSString *_glyphSymbol;
@@ -141,6 +143,19 @@ static BOOL speakerSupported(void) { return NSProcessInfo.processInfo.operatingS
 
 // SF Symbols carry baseline and alignment offsets, and wide ones (AirPods, a car) aren't square: the slider showed
 // them off centre. Drawn into a square canvas centred on the symbol itself, every glyph sits in the middle.
+// The module material Control Center draws behind its own expanded modules (Wi-Fi, Focus...): the slider has its own
+// background, so the module provides its own platter and the expanded list needs this one.
+static UIView *OVModulePanel(void) {
+    Class m = NSClassFromString(@"CCUIControlCenterMaterialView");
+    for (NSString *n in @[@"_moduleBackgroundMaterialView", @"moduleBackgroundMaterialView"]) {
+        SEL sel = NSSelectorFromString(n);
+        if ([m respondsToSelector:sel]) {
+            UIView *v = ((id (*)(id, SEL))objc_msgSend)(m, sel);
+            if ([v isKindOfClass:UIView.class]) return v;
+        }
+    }
+    return [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+}
 static UIImage *OVCenteredGlyph(UIImage *img) {
     if (!img) return nil;
     CGSize z = img.size;
@@ -162,6 +177,15 @@ static UIImage *OVCenteredGlyph(UIImage *img) {
     if (radius && [_slider respondsToSelector:@selector(setContinuousSliderCornerRadius:)]) [_slider setContinuousSliderCornerRadius:radius()];
     [_slider addTarget:self action:@selector(sliderChanged) forControlEvents:UIControlEventValueChanged];
     [self.view addSubview:_slider];
+
+    _menuPanel = OVModulePanel();
+    _menuPanel.frame = self.view.bounds;
+    _menuPanel.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    _menuPanel.layer.cornerRadius = 38;
+    _menuPanel.layer.cornerCurve = kCACornerCurveContinuous;
+    _menuPanel.clipsToBounds = YES;
+    _menuPanel.hidden = YES;
+    [self.view insertSubview:_menuPanel belowSubview:_slider];
 
     _menu = [UIStackView new];
     _menu.axis = UILayoutConstraintAxisVertical;
@@ -300,6 +324,7 @@ static UIImage *OVCenteredGlyph(UIImage *img) {
     _expanded = expanded;
     if (expanded) [self buildMenu];
     _menu.hidden = !expanded;
+    _menuPanel.hidden = !expanded;
     _slider.hidden = expanded;
 }
 @end
