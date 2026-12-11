@@ -42,7 +42,8 @@ extern NSString *kMRMediaRemoteActivePlayerPathsDidChange;
 typedef void (^MRStateBlock)(unsigned int state);
 static void (*pGetPlaybackStateForPlayer)(id path, dispatch_queue_t queue, MRStateBlock block);
 static void (*pGetNowPlayingInfo)(dispatch_queue_t queue, void (^block)(id info));
-static void (*pGetNowPlayingInfoForPlayer)(id path, dispatch_queue_t queue, void (^block)(id info)); // one player's info
+// one player's info: (path, include artwork, queue, block), the same on iOS 17.0, 18.6 and 26.6 (checked in the code)
+static void (*pGetNowPlayingInfoForPlayer)(id path, Boolean artwork, dispatch_queue_t queue, void (^block)(id info));
 typedef void (^MRResultBlock)(id result);
 static Boolean (*pSendCommand)(unsigned int cmd, NSDictionary *opts);
 static void (*pSetElapsedTime)(double elapsed); // mixer seek (to the Now Playing app)
@@ -371,7 +372,7 @@ static void msRefreshWebInfo(NSDictionary *item) {
     @try { path = cls ? [[cls alloc] initWithOrigin:pGetLocalOrigin() client:item[@"client"] player:item[@"player"]] : nil; }
     @catch (NSException *e) { return; }
     if (!path) return;
-    pGetNowPlayingInfoForPlayer(path, mrq, ^(id info) {
+    pGetNowPlayingInfoForPlayer(path, true, mrq, ^(id info) {
         NSDictionary *inf = [info isKindOfClass:NSDictionary.class] ? [info copy] : nil;
         dispatch_async(dispatch_get_main_queue(), ^{
             msFileNPInfo(b, inf, @"web player");
@@ -1507,7 +1508,7 @@ static void refreshAppList(void) {
                     if (!bundle.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"] || (parent.length && !service)) {
                         if (parent.length && pid > 0) excludedParents[@(pid)] = parent;
                         // web audio with a known browser: a page of its own, as the browser (its WebKit player)
-                        web = parent.length && pid > 0 && ![parent isEqualToString:@"com.apple.SafariViewService"] && access(WEBPAGESOFF, F_OK) != 0;
+                        web = parent.length && pid > 0 && ![parent isEqualToString:@"com.apple.SafariViewService"] && access(WEBPAGESOFF, F_OK) != 0 && pGetNowPlayingInfoForPlayer;
                         if (pid > 0 && (parent.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"])) webClients[@(pid)] = client;
                         if (bundle.length) mslog(@"excluded %@ parent=%@", bundle, parent ?: @"");
                         static BOOL pidMapLogged;
@@ -3978,7 +3979,9 @@ static void resolveMediaRemote(void) {
     pClientGetProcessIdentifier = (typeof(pClientGetProcessIdentifier))dlsym(h, "MRNowPlayingClientGetProcessIdentifier");
     pPlayerGetIdentifier = (typeof(pPlayerGetIdentifier))dlsym(h, "MRNowPlayingPlayerGetIdentifier");
     pGetPlaybackStateForPlayer = (typeof(pGetPlaybackStateForPlayer))dlsym(h, "MRMediaRemoteGetPlaybackStateForPlayer");
-    pGetNowPlayingInfoForPlayer = (typeof(pGetNowPlayingInfoForPlayer))dlsym(h, "MRMediaRemoteGetNowPlayingInfoForPlayer");
+    // only where its arguments were checked (iOS 17 and later); before that web audio keeps the Now Playing page
+    if (NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17)
+        pGetNowPlayingInfoForPlayer = (typeof(pGetNowPlayingInfoForPlayer))dlsym(h, "MRMediaRemoteGetNowPlayingInfoForPlayer");
     pGetNowPlayingInfo = (typeof(pGetNowPlayingInfo))dlsym(h, "MRMediaRemoteGetNowPlayingInfo");
     pSendCommandToPlayerWithResult = (typeof(pSendCommandToPlayerWithResult))dlsym(h, "MRMediaRemoteSendCommandToPlayerWithResult");
     // iOS 14 has no ...WithResult, only MRMediaRemoteSendCommandToPlayer (same arguments, the
