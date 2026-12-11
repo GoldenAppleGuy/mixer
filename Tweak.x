@@ -1740,7 +1740,8 @@ static void msAddUnityNotch(UISlider *s) {
 @end
 
 // ---- per-app output (1.2 prototype). Mixer's audiomxd side (MultiProbe for now) reads outputs.plist
-// { displayID: "speaker" } and moves the app's audio live; no entry = the app follows the phone's output.
+// { displayID: "speaker" | "local" } and moves the app's audio live; no entry = the app follows the phone's output.
+// "local" = the phone's own output while its media plays on an Apple TV or HomePod (iOS moves only the media output).
 #define MSOUTFILE "/var/mobile/Library/Caches/com.apple.audiomxd/outputs.plist"
 #define MSOUTNOTE "com.goldenappleguy.multiprobe.outputs"
 static NSString *const MSAppOutputsChanged = @"MSAppOutputsChanged";
@@ -1791,13 +1792,25 @@ static NSString *msRouteName(void) {
     if (msRouteIsBuiltIn()) return @"iPhone";
     return msRouteLabel() ?: msRoutePort().portName ?: @"Headphones";
 }
+static NSString *msPortSymbol(AVAudioSessionPortDescription *o);
 static NSString *msRouteSymbol(void) {
     if (msRouteIsAirPlay()) {
         NSString *l = msRouteLabel().lowercaseString;
         return [l containsString:@"tv"] ? @"appletv.fill" : [l containsString:@"homepod"] ? @"homepod.fill" : @"airplayaudio";
     }
     if (msRouteIsBuiltIn()) return @"iphone.gen3";
+    return msPortSymbol(msRoutePort());
+}
+// the phone's own output while its media plays on AirPlay: an Apple TV or HomePod takes only the media output, the
+// rest of the phone (SpringBoard's session included) stays on this port. nil when that is the iPhone itself.
+static AVAudioSessionPortDescription *msLocalPort(void) {
+    if (!msRouteIsAirPlay()) return nil;
     AVAudioSessionPortDescription *o = msRoutePort();
+    if (!o || [o.portType isEqualToString:AVAudioSessionPortAirPlay] || [o.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker]
+        || [o.portType isEqualToString:AVAudioSessionPortBuiltInReceiver]) return nil;
+    return o;
+}
+static NSString *msPortSymbol(AVAudioSessionPortDescription *o) {
     NSString *n = o.portName.lowercaseString ?: @"";
     if ([n containsString:@"airpods max"]) return @"airpodsmax";
     if ([n containsString:@"airpods pro"]) return @"airpodspro";
@@ -1889,7 +1902,7 @@ static UIButton *msFindButton(UIView *v) {
 - (void)setApp:(NSString *)app { _app = [app copy]; [self setupAppMenu]; }
 - (void)setAppProvider:(NSString *(^)(void))p { _appProvider = [p copy]; [self setupAppMenu]; }
 // With the audiomxd part installed, a tap opens a menu: the phone's output, iPhone Speaker (when the phone plays
-// somewhere else), and Other Outputs (iOS's picker, for the whole phone). Without it, a tap opens iOS's picker as before.
+// somewhere else), the phone's own output (when its media is on an Apple TV or HomePod), and Other Outputs (iOS's picker, for the whole phone). Without it, a tap opens iOS's picker as before.
 - (void)setupAppMenu {
     if (!msMultiOutput()) return;
     __weak MSOutputButton *weakSelf = self;
@@ -1908,13 +1921,23 @@ static UIButton *msFindButton(UIView *v) {
 - (NSArray<UIMenuElement *> *)menuItems {
     NSString *app = [self currentApp];
     if (!app) return @[];
-    BOOL speaker = [msAppOutput(app) isEqualToString:@"speaker"];
+    NSString *rule = msAppOutput(app);
+    BOOL speaker = [rule isEqualToString:@"speaker"];
     BOOL builtIn = msRouteIsBuiltIn();
+    AVAudioSessionPortDescription *local = msLocalPort();
+    BOOL onLocal = local && [rule isEqualToString:@"local"];
     NSMutableArray *items = [NSMutableArray array];
+    // the phone's media output (an AirPlay device when one is picked): no rule
     UIAction *route = [UIAction actionWithTitle:msRouteName() image:[UIImage systemImageNamed:msRouteSymbol()] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, nil); }];
-    route.state = speaker && !builtIn ? UIMenuElementStateOff : UIMenuElementStateOn;
+    route.state = (speaker && !builtIn) || onLocal ? UIMenuElementStateOff : UIMenuElementStateOn;
     if (@available(iOS 15.0, *)) route.subtitle = @"Phone Output";
     [items addObject:route];
+    // media on an Apple TV or HomePod: the rest of the phone stays on its own output (AirPods, headphones, car)
+    if (local) {
+        UIAction *own = [UIAction actionWithTitle:local.portName ?: @"Headphones" image:[UIImage systemImageNamed:msPortSymbol(local)] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, @"local"); }];
+        own.state = onLocal ? UIMenuElementStateOn : UIMenuElementStateOff;
+        [items addObject:own];
+    }
     if (!builtIn) {
         UIAction *spk = [UIAction actionWithTitle:@"iPhone Speaker" image:[UIImage systemImageNamed:@"iphone.gen3"] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, @"speaker"); }];
         spk.state = speaker ? UIMenuElementStateOn : UIMenuElementStateOff;
@@ -1928,12 +1951,15 @@ static UIButton *msFindButton(UIView *v) {
     [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[other]]];
     return items;
 }
-// the glyph shows an iPhone while the app plays on the speaker and something else is the phone's output
+// the glyph shows where the app plays when that isn't the phone's media output
 - (void)refreshGlyph {
     NSString *app = [self currentApp];
-    BOOL speaker = app && [msAppOutput(app) isEqualToString:@"speaker"] && !msRouteIsBuiltIn();
+    NSString *rule = app ? msAppOutput(app) : nil;
+    BOOL speaker = [rule isEqualToString:@"speaker"] && !msRouteIsBuiltIn();
+    AVAudioSessionPortDescription *local = [rule isEqualToString:@"local"] ? msLocalPort() : nil;
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:self.glyphSize ?: 18 weight:UIImageSymbolWeightSemibold];
-    [self setImage:[UIImage systemImageNamed:speaker ? @"iphone.gen3" : @"airplayaudio" withConfiguration:cfg] forState:UIControlStateNormal];
+    NSString *sym = speaker ? @"iphone.gen3" : local ? msPortSymbol(local) : @"airplayaudio";
+    [self setImage:[UIImage systemImageNamed:sym withConfiguration:cfg] forState:UIControlStateNormal];
 }
 - (void)tapped {
     if (self.showsMenuAsPrimaryAction) return; // the menu handles it
