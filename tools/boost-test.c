@@ -378,6 +378,51 @@ static void test14(void) {
     free(x); free(y); free(t); free(pb);
 }
 
+
+// Loudness: a quiet bed (0.4 sine) with 0.95 transients every 10 ms, boosted 2x. The soft clipper keeps the bed loud
+// where the limiter alone turns everything down after each transient.
+static void loud_signal(float *x, int n) {
+    for (int i = 0; i < n; i++) x[i] = sine_at(i, 0.4f) + ((i % 480) < 24 ? 0.55f : 0.0f);
+}
+static double rms_after(const float *y, int n, int from) {
+    double s = 0;
+    for (int i = from; i < n; i++) s += (double)y[i] * y[i];
+    return sqrt(s / (n - from));
+}
+static void test15(void) {
+    int n = NBUF * FRAMES;
+    float *x = malloc(n * 4), *a = malloc(n * 4), *b = malloc(n * 4), *t = malloc(NBUF * 4);
+    loud_signal(x, n);
+    for (int k = 0; k < NBUF; k++) t[k] = 2.0f;
+    MXBoostParams p = mxBoostMakeParams(true, 80, -1.0f), q = p;
+    q.knee = mxBoostKnee(50);
+    MXBoostParams *pa = malloc(NBUF * sizeof *pa), *pb = malloc(NBUF * sizeof *pb);
+    for (int k = 0; k < NBUF; k++) { pa[k] = p; pb[k] = q; }
+    run_stream_p(0, 1, NBUF, FRAMES, x, t, pa, a);
+    run_stream_p(0, 1, NBUF, FRAMES, x, t, pb, b);
+    double ra = rms_after(a, n, (int)(0.5 * SR)), rb = rms_after(b, n, (int)(0.5 * SR));
+    float pk = frame_peak(b, n, 1);
+    report(pk <= p.ceiling + 1e-6f && rb > ra * 1.3, 15, "loudness 50%%: peak %.4f (ceiling %.4f), RMS %.4f vs limiter only %.4f (+%.1f dB)",
+           pk, p.ceiling, rb, ra, 20 * log10(rb / ra));
+    free(x); free(a); free(b); free(t); free(pa); free(pb);
+}
+static void test16(void) {
+    // below the knee nothing changes: a 0.5 sine at 100% with loudness 50% (knee 0.7 x 0.891 = 0.624) is untouched
+    int n = 8 * FRAMES;
+    float *x = malloc(n * 4), *y = malloc(n * 4), *t = malloc(8 * 4);
+    fill_sine(x, n, 1, 0.5f, 0);
+    for (int k = 0; k < 8; k++) t[k] = 1.0f;
+    MXBoostParams p = mxBoostMakeParams(true, 80, -1.0f);
+    p.knee = mxBoostKnee(50);
+    MXBoostParams pb[8];
+    for (int k = 0; k < 8; k++) pb[k] = p;
+    run_stream_p(1, 1, 8, FRAMES, x, t, pb, y);
+    float d = 0;
+    for (int i = 0; i < n; i++) if (fabsf(y[i] - x[i]) > d) d = fabsf(y[i] - x[i]);
+    report(d == 0 && mxBoostKnee(0) == 0, 16, "loudness below the knee: max change %.9f; 0%% is off", d);
+    free(x); free(y); free(t);
+}
+
 int main(void) {
     test1();
     test2();
@@ -393,6 +438,8 @@ int main(void) {
     test12();
     test13();
     test14();
+    test15();
+    test16();
     printf("%s (%d failure%s)\n", failures ? "FAILED" : "ALL PASSED", failures, failures == 1 ? "" : "s");
     return failures ? 1 : 0;
 }

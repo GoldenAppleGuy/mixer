@@ -1651,7 +1651,8 @@ static void msWriteBoostPlist(void) {
         [@{@"limiter": @(msLimiterOn()),
            @"ceilingDB": @(msLimiterValue(@"LimiterCeilingDB", -1, -12, 0)),
            @"releaseMs": @(msLimiterValue(@"LimiterReleaseMs", 80, 10, 1000)),
-           @"holdMs": @(msLimiterValue(@"LimiterHoldMs", 5, 0, 50))} writeToFile:@(BOOSTP) atomically:YES];
+           @"holdMs": @(msLimiterValue(@"LimiterHoldMs", 5, 0, 50)),
+           @"loudness": @(msLimiterValue(@"Loudness", 50, 0, 100))} writeToFile:@(BOOSTP) atomically:YES];
         notify_post(AVOLNOTE);
     } @catch (NSException *e) { mslog(@"boost write exception %@", e.name); }
 }

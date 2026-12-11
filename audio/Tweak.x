@@ -712,7 +712,7 @@ static void mixCycle(void) {
             blog(@"VOL mixer off, ducks released");
         }
         // the output stage only limits: the sessions are already at their levels. With the limiter off it does nothing.
-        mxBoostSetState(anyBoost && bs.limit, access(BOOSTDEBUG, F_OK) == 0, bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs);
+        mxBoostSetState(anyBoost && bs.limit, access(BOOSTDEBUG, F_OK) == 0, bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs, bs.loudness);
         mixerWasOff = off;
         lastVolumes = vols;
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];

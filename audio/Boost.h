@@ -14,7 +14,10 @@ typedef struct { float env; int hold; float g; int primed; } MXBoostState;
 
 // ceiling: linear limiter ceiling (-1 dBFS by default: headroom for AAC to AirPods); rel: envelope release per frame
 // hold: frames the envelope stays at a peak before releasing
-typedef struct { float ceiling, rel; bool limit; int hold; } MXBoostParams;
+// knee: the Loudness stage, a soft clipper before the limiter. Samples below knee x ceiling pass unchanged, above it
+// they bend smoothly toward the ceiling (tanh), so loud passages keep their level instead of the limiter turning the
+// whole mix down. 0 (or >= 1) = off.
+typedef struct { float ceiling, rel; bool limit; int hold; float knee; } MXBoostParams;
 static const MXBoostParams mxBoostDefaultParams __attribute__((unused)) = {0.891f, 0.99973962f, true, MXB_HOLD}; // 80 ms release
 
 // dB below full scale -> linear ceiling; release time in ms at 48 kHz -> per-frame envelope coefficient
@@ -24,6 +27,19 @@ static __attribute__((unused)) MXBoostParams mxBoostMakeParams(bool limit, float
 }
 
 typedef struct { float minLim; uint32_t limited; } MXBoostStats;
+
+// Loudness amount (0-100 %) -> knee as a fraction of the ceiling: 0 % off, 50 % 0.7, 100 % 0.4
+static __attribute__((unused)) float mxBoostKnee(float percent) {
+    if (!(percent > 0)) return 0;
+    return 1.0f - 0.006f * fminf(percent, 100.0f);
+}
+
+static inline float mxbSoft(float x, float c, float k) {
+    float t = k * c, a = fabsf(x);
+    if (a <= t) return x;
+    float y = t + (c - t) * tanhf((a - t) / (c - t));
+    return copysignf(y, x);
+}
 
 // Every buffer b has ch_b = mNumberChannels (>= 1) and frames_b = mDataByteSize / (4 * ch_b); all frames must match.
 static __attribute__((unused)) bool mxBoostLayout(const AudioBufferList *abl, uint32_t *frames) {
@@ -67,9 +83,18 @@ static __attribute__((unused)) bool mxBoostRun(MXBoostState *st, AudioBufferList
         st->env = 0;
         st->hold = 0;
     }
+    bool soft = p->limit && p->knee > 0 && p->knee < 1;
     for (uint32_t i = 0; i < frames; i++) {
         float g = st->g + (target - st->g) * (float)(i + 1) / (float)frames;
         float lim = 1.0f;
+        if (soft) { // the Loudness stage: gain and soft clip in place, then the limiter sees what it bent
+            for (uint32_t b = 0; b < abl->mNumberBuffers; b++) {
+                uint32_t ch = abl->mBuffers[b].mNumberChannels;
+                float *x = (float *)abl->mBuffers[b].mData;
+                for (uint32_t c = 0; c < ch; c++) x[i * ch + c] = mxbSoft(x[i * ch + c] * g, p->ceiling, p->knee);
+            }
+            g = 1.0f;
+        }
         if (p->limit) {
             float m = 0;
             for (uint32_t b = 0; b < abl->mNumberBuffers; b++) {
@@ -144,6 +169,7 @@ static _Atomic uint32_t mxbDebug;
 static _Atomic uint32_t mxbHold;                        // frames
 static _Atomic uint32_t mxbCeiling, mxbRel, mxbLimitOn; // limiter params as the RT side reads them (float bits; bool)
 static _Atomic uint32_t mxbRelMs, mxbCeilDB;            // the same settings in their own units, for the debug line
+static _Atomic uint32_t mxbKnee;                        // Loudness knee (float bits; 0 = off)
 static void *mxbOrigCreate;
 static bool mxbInstalled;
 // set once a media output has actually been wrapped: on a system that names or opens its outputs differently the
@@ -215,7 +241,7 @@ static OSStatus mxbIOProc(MXBAudioObjectID dev, const AudioTimeStamp *now, const
     if (dbg) mxbMaxF(&rec->peakIn, mxbPeak(out));
     MXBoostStats st = {1.0f, 0};
     MXBoostParams prm = {mxbLoadF(&mxbCeiling), mxbLoadF(&mxbRel), atomic_load_explicit(&mxbLimitOn, memory_order_relaxed) != 0,
-                         (int)atomic_load_explicit(&mxbHold, memory_order_relaxed)};
+                         (int)atomic_load_explicit(&mxbHold, memory_order_relaxed), mxbLoadF(&mxbKnee)};
     bool ok = mxBoostRun(&rec->state, out, 1.0f, &prm, dbg ? &st : NULL); // the mix is already at each session's level: limit only
     if (dbg) {
         atomic_fetch_add_explicit(&rec->calls, 1, memory_order_relaxed);
@@ -284,7 +310,8 @@ static bool mxbIsMedia(NSString *uid) {
     static NSSet *media;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
-        media = [NSSet setWithObjects:@"VirtualAudioDevice_Default", @"VirtualAudioDevice_Music", nil];
+        // SpeakerAlert: an app Mixer sends to the iPhone speaker while the phone's output is elsewhere plays there
+        media = [NSSet setWithObjects:@"VirtualAudioDevice_Default", @"VirtualAudioDevice_Music", @"VirtualAudioDevice_SpeakerAlert", nil];
     });
     return uid && [media containsObject:uid];
 }
@@ -302,9 +329,12 @@ static int mxbFloatOutput(MXBAudioObjectID dev, AudioStreamBasicDescription *f) 
 static dispatch_queue_t mxbQ(void);
 static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *client, MXBIOProcID *outID) {
     uintptr_t caller = mxbStrip(__builtin_return_address(0));
-    if (!proc || caller < mxbTextLo || caller >= mxbTextHi)
+    bool fromToolbox = caller >= mxbTextLo && caller < mxbTextHi;
+    // the iPhone Speaker output may come through another hook first (MultiProbe's per-app speaker volume): wrap it
+    // from any caller, after that hook, so the limiter sees the level the speaker actually gets
+    NSString *uid = proc ? mxbDeviceString(dev, 'uid ') : nil;
+    if (!proc || !(fromToolbox || [uid isEqualToString:@"VirtualAudioDevice_SpeakerAlert"]))
         return ((MXBCreateFn)mxbOrigCreate)(dev, proc, client, outID);
-    NSString *uid = mxbDeviceString(dev, 'uid ');
     NSString *name = mxbDeviceString(dev, 'lnam');
     AudioStreamBasicDescription f = {0};
     int isFloat = mxbFloatOutput(dev, &f);
@@ -367,8 +397,9 @@ static void mxbSetDebugTimer(bool on) {
 }
 
 // Called from mixCycle (not real-time): publishes activity, the limiter settings and the debug flag.
-static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs, float ceilingDB, float holdMs) {
+static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs, float ceilingDB, float holdMs, float loudness) {
     MXBoostParams p = mxBoostMakeParams(limit, releaseMs, ceilingDB);
+    mxbStoreF(&mxbKnee, mxBoostKnee(loudness));
     atomic_store(&mxbHold, (uint32_t)(holdMs * 48.0f));
     mxbStoreF(&mxbCeiling, p.ceiling);
     mxbStoreF(&mxbRel, p.rel);
@@ -384,7 +415,7 @@ static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs
 static void mxBoostInstall(void) {
     mxbLock = [NSObject new];
     mxbRecs = [NSMutableArray array];
-    mxBoostSetState(false, false, true, 80.0f, -1.0f, 5.0f); // defaults until the first mixer cycle publishes the prefs
+    mxBoostSetState(false, false, true, 80.0f, -1.0f, 5.0f, 50.0f); // defaults until the first mixer cycle publishes the prefs
     if (access(MIXDIR "boost.off", F_OK) == 0) { blog(@"BOOST hook skipped: boost.off present"); return; }
     void *fn = dlsym(RTLD_DEFAULT, "AudioDeviceCreateIOProcID");
     if (!fn || !mxbFindAudioToolboxText()) { blog(@"BOOST hook not installed: AudioDeviceCreateIOProcID %s, AudioToolbox __TEXT %s", fn ? "found" : "missing", mxbTextHi ? "found" : "missing"); return; }
@@ -395,16 +426,17 @@ static void mxBoostInstall(void) {
     blog(@"BOOST AudioDeviceCreateIOProcID wrap %@ (AudioToolbox __TEXT 0x%lx-0x%lx)", mxbInstalled ? @"installed" : @"FAILED", (unsigned long)mxbTextLo, (unsigned long)mxbTextHi);
 }
 
-typedef struct { BOOL limit; float releaseMs; float ceilingDB; float holdMs; } MXBoostSettings;
+typedef struct { BOOL limit; float releaseMs; float ceilingDB; float holdMs; float loudness; } MXBoostSettings;
 // boost.plist, written by SpringBoard next to volumes.plist
 static MXBoostSettings mxBoostSettings(NSString *path) {
     NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:path];
-    NSNumber *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"], *h = b[@"holdMs"];
+    NSNumber *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"], *h = b[@"holdMs"], *ld = b[@"loudness"];
     MXBoostSettings s;
     s.limit = [l isKindOfClass:NSNumber.class] ? l.boolValue : YES;
     s.releaseMs = fminf(fmaxf([r isKindOfClass:NSNumber.class] ? r.floatValue : 80.0f, 10.0f), 1000.0f);
     s.ceilingDB = fminf(fmaxf([c isKindOfClass:NSNumber.class] ? c.floatValue : -1.0f, -12.0f), 0.0f);
     s.holdMs = fminf(fmaxf([h isKindOfClass:NSNumber.class] ? h.floatValue : 5.0f, 0.0f), 50.0f);
+    s.loudness = fminf(fmaxf([ld isKindOfClass:NSNumber.class] ? ld.floatValue : 50.0f, 0.0f), 100.0f);
     return s;
 }
 #endif // !MX_BOOST_TEST

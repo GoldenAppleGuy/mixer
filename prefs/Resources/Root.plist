@@ -415,6 +415,36 @@
 			<true/>
 		</dict>
 		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>cellClass</key>
+			<string>MSIntegerSliderCell</string>
+			<key>key</key>
+			<string>Loudness</string>
+			<key>inlineLabel</key>
+			<string>Loudness</string>
+			<key>default</key>
+			<integer>50</integer>
+			<key>min</key>
+			<integer>0</integer>
+			<key>max</key>
+			<integer>100</integer>
+			<key>isSegmented</key>
+			<true/>
+			<key>segmentCount</key>
+			<integer>20</integer>
+			<key>showValue</key>
+			<true/>
+			<key>valueSuffix</key>
+			<string>%</string>
+			<key>boost</key>
+			<true/>
+		</dict>
+		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
