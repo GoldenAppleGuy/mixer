@@ -21,7 +21,8 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **A page for every app**: each app playing gets its own page in the Mixer Player module. Swipe between them; each page's buttons control its own app.
 - **Output and mixer buttons** on every page: one picks where the audio plays, the other opens the volume mixer. Long pressing the player opens it too.
 - **Closed apps**: pressing play on an app that is no longer running opens it in the background and starts it, instead of starting Apple Music.
-- **Skip buttons**: apps that skip by seconds, such as podcast apps, get back and forward buttons with their own intervals. Live streams that can't pause get a stop button.
+- **Skip buttons**: apps that skip by seconds, such as podcast apps, get back and forward buttons with their own intervals. Live streams that can't pause get a stop button. In apps that only skip, dragging the progress bar skips by the distance dragged.
+- **Web pages** (iOS 17 and later): sound from a website gets its own page under the browser's name, with its own controls.
 
 ### Volume mixer
 
@@ -29,6 +30,14 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **Always Show**: keeps an app's row while the app is open, so its volume can be set before it plays.
 - **Time Remaining**: shows the time left instead of the length.
 - **Mixer Volumes**: a small Control Center button that opens the mixer on its own.
+
+### Outputs (iOS 17 and later)
+
+- **Per-app output**: an app's output button picks where it plays. An app set to iPhone Speaker plays there while the others play on AirPods, headphones or a car. Each button shows the device its app plays on.
+- **Output Volume modules** for Control Center:
+  - **iPhone Speaker Volume** sets the level of apps sent to the iPhone speaker. Alarms and ringtones keep their own level.
+  - **Main Output Volume** sets the phone's own output, like the stock volume slider.
+  - **Output Volume** does either: a long press picks which.
 
 ### Volume Boost
 
@@ -38,6 +47,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **Ceiling**: the highest level the limiter lets through, -12 to 0 dB (default -1). Higher is louder; lower leaves more headroom for Bluetooth headphones.
 - **Release**: how fast it recovers after a peak, 10 to 500 ms (default 80). Shorter is louder but can pump.
 - **Hold**: how long it waits before recovering, 0 to 50 ms (default 5). Longer sounds steadier.
+- **Loudness**: rounds off peaks before the limiter, 0 to 100% (default 50). Higher is louder and fuller; lower is cleaner.
 - **iOS 14, 15 and 17 or later**: on iOS 16 the volume mixer stays at 100%.
 
 ### Solo button
@@ -52,6 +62,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 
 - **Hidden Apps**: no player page or mixer row. Their audio still plays.
 - **Settings** in the Settings app, with a shortcut to Control Center settings for adding the modules.
+- **Audio restart**: when the audio service started without Mixer (after safe mode, for example), Mixer restarts it after the next respring while nothing plays. Otherwise the mixer shows a note; a tap restarts it.
 
 ### RemoteCompanion
 
@@ -60,7 +71,7 @@ With [RemoteCompanion](https://github.com/saihgupr/remotecompanion) 4.5 or later
 - **Actions**: set or change an app's volume, mute it, play, pause or skip in a given app, hide or show an app, turn mixing on or off, switch between all apps and chosen apps, set Web Audio, turn Mixer on or off, and read its status.
 - **Trigger**: an app starting to play, or the last one stopping.
 - **Conditions**: how many apps are playing, and whether mixing is on.
-- **Settings**: Mixer's main settings, including Volume Boost, Maximum Boost and the limiter settings, on the add-on's page in RemoteCompanion.
+- **Settings**: Mixer's main settings, including Volume Boost, Maximum Boost, the limiter settings and Loudness, on the add-on's page in RemoteCompanion.
 
 ### Command line
 
@@ -118,11 +129,12 @@ Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo
 | Path | What |
 | --- | --- |
 | `Tweak.x` | SpringBoard: player pages, the volume mixer, the solo button, Now Playing handling, and the commands `mixerctl` sends |
-| `audio/` | Mixing and Volume Boost in `audiomxd` (iOS 17 and later); `audio/Boost.h` is the limiter (also used by `audio14/` and `audio15/`), tested by `tools/boost-test.c` on a Mac |
+| `audio/` | Mixing, Volume Boost and per-app output in `audiomxd` (iOS 17 and later); `audio/Outputs.h` is per-app output and the speaker volume, `audio/Boost.h` is the limiter (also used by `audio14/` and `audio15/`), tested by `tools/boost-test.c` on a Mac |
 | `audio15/`, `audio14/` | Mixing in `mediaserverd` (iOS 14 to 16) |
 | `app/` | Helper inside media apps: reports each app's own playing state |
 | `playermodule/` | Mixer Player, the Control Center player (CCSupport bundle) |
 | `ccmodule/` | Mixer Volumes, the Control Center volume mixer (CCSupport bundle) |
+| `outputmodule/` | Output Volume, iPhone Speaker Volume and Main Output Volume (one source, three CCSupport bundles) |
 | `prefs/` | Settings page (PreferenceLoader bundle) |
 | `ctl/` | `mixerctl` |
 | `layout/` | PreferenceLoader entry, and the RemoteCompanion add-on (`Library/RemoteCompanion/AddOns/mixer.json`) |
@@ -135,7 +147,9 @@ Released through the [GoldenAppleGuy repo](https://goldenappleguy.github.io/repo
 
 **Control.** MediaRemote sends commands for an app that isn't Now Playing to the Now Playing app instead. While a page is shown, Mixer makes its app Now Playing, so the page's buttons reach it. A helper inside each media app reports the app's own playing state, because MediaRemote keeps listing apps that lost Now Playing as paused.
 
-**Volume.** The audio daemon lowers each app's audio sessions to the level its slider sets, the same way iOS ducks sound under a notification.
+**Volume.** The audio daemon lowers each app's audio sessions to the level its slider sets, the same way iOS ducks sound under a notification. Above 100%, a limiter on the output keeps the boosted sound under its ceiling.
+
+**Output.** iOS already sends alarms to the iPhone speaker while headphones are connected. Mixer gives an app's audio sessions that same destination, so the app plays on the speaker while the rest stay on the phone's output. The speaker volume is applied to that output inside the audio daemon.
 
 ## Settings
 

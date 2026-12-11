@@ -167,6 +167,12 @@
       "domain": "com.goldenappleguy.mixer", "key": "LimiterReleaseMs", "notify": "com.goldenappleguy.mixer/changed" },
     { "id": "limiter_ceiling", "title": "Limiter Ceiling", "type": "choice", "default": -1,
       "choices": [ { "value": -3, "label": "-3 dB" }, { "value": -1, "label": "-1 dB" }, { "value": 0, "label": "0 dB" } ],
-      "domain": "com.goldenappleguy.mixer", "key": "LimiterCeilingDB", "notify": "com.goldenappleguy.mixer/changed" }
+      "domain": "com.goldenappleguy.mixer", "key": "LimiterCeilingDB", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "limiter_hold", "title": "Limiter Hold", "type": "choice", "default": 5,
+      "choices": [ { "value": 0, "label": "0 ms" }, { "value": 5, "label": "5 ms" }, { "value": 20, "label": "20 ms" } ],
+      "domain": "com.goldenappleguy.mixer", "key": "LimiterHoldMs", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "loudness", "title": "Loudness", "type": "choice", "default": 50,
+      "choices": [ { "value": 0, "label": "0%" }, { "value": 50, "label": "50%" }, { "value": 100, "label": "100%" } ],
+      "domain": "com.goldenappleguy.mixer", "key": "Loudness", "notify": "com.goldenappleguy.mixer/changed" }
   ]
 }
