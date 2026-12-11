@@ -52,8 +52,8 @@ int main(int argc, char **argv) {
     MXImage im;
     if (!mxImageInit(&im, mem, slide)) { puts("image: no function starts"); return 1; }
     printf("function starts: %u\n", im.nstarts);
-    const char *byName[] = {"CMSUtility_ShouldInterrupt", "cmsSetIsPlaying"};
-    for (int i = 0; i < 2; i++) {
+    const char *byName[] = {"CMSUtility_ShouldInterrupt", "cmsSetIsPlaying", "cmsUpdateAudioBehavior"};
+    for (int i = 0; i < 3; i++) {
         void *p = mxFindByName(&im, byName[i]);
         printf("%-48s 0x%llx\n", byName[i], p ? (unsigned long long)((uintptr_t)p - slide) : 0ULL);
     }

@@ -1740,15 +1740,15 @@ static void msAddUnityNotch(UISlider *s) {
 }
 @end
 
-// ---- per-app output (1.2 prototype). Mixer's audiomxd side (MultiProbe for now) reads outputs.plist
-// { displayID: "speaker" } and moves the app's audio live; no entry = the app follows the phone's output.
+// ---- per-app output (iOS 17+). Mixer's audiomxd part (audio/Outputs.h) reads outputs.plist { displayID: "speaker" }
+// and moves the app's audio live; no entry = the app follows the phone's output.
 #define MSOUTFILE "/var/mobile/Library/Caches/com.apple.audiomxd/outputs.plist"
-#define MSOUTNOTE "com.goldenappleguy.multiprobe.outputs"
+#define MSOUTREADY "/var/mobile/Library/Caches/com.apple.audiomxd/outputs.ready"
+#define MSOUTNOTE "com.goldenappleguy.mixer.audio.outputs"
 static NSString *const MSAppOutputsChanged = @"MSAppOutputsChanged";
 static BOOL msMultiOutput(void) {
-    // the audiomxd part that can do it is installed (prototype: MultiProbe)
-    return access("/var/jb/Library/MobileSubstrate/DynamicLibraries/MultiProbe.dylib", F_OK) == 0
-        || access("/Library/MobileSubstrate/DynamicLibraries/MultiProbe.dylib", F_OK) == 0;
+    // the audiomxd part says per-app output works on this iOS (it writes the file once its hooks are in)
+    return access(MSOUTREADY, F_OK) == 0;
 }
 static NSString *msAppOutput(NSString *app) {
     if (!app) return nil;

@@ -162,9 +162,41 @@ typedef struct MXBRecord {
     MXBoostState state;
     _Atomic uint32_t calls, failed, limited;
     _Atomic uint32_t peakIn, peakOut, minLim; // float bits (non-negative floats order like their bits)
+    bool speaker;  // VirtualAudioDevice_SpeakerAlert: per-app speaker output, with its own volume
+    float spkCur;  // IO thread only
 } MXBRecord;
 
 static _Atomic uint32_t mxbActive;
+static _Atomic uint32_t mxbSpkGain = 0x3f800000; // the speaker output's own volume (float bits, 1.0)
+static _Atomic uint64_t mxbSpkFrames;             // frames the speaker output has played (is it in use?)
+static __attribute__((unused)) void mxBoostSetSpeakerGain(float g) {
+    if (!(g >= 0)) g = 0;
+    if (g > 1) g = 1;
+    uint32_t b;
+    memcpy(&b, &g, 4);
+    atomic_store(&mxbSpkGain, b);
+}
+static __attribute__((unused)) uint64_t mxBoostSpeakerFrames(void) { return atomic_load(&mxbSpkFrames); }
+// the speaker output's volume, ramped across the buffer (no clicks)
+static void mxbSpeakerGain(MXBRecord *rec, AudioBufferList *out) {
+    uint32_t frames;
+    if (!mxBoostLayout(out, &frames) || !frames) return;
+    atomic_fetch_add_explicit(&mxbSpkFrames, frames, memory_order_relaxed);
+    uint32_t bits = atomic_load_explicit(&mxbSpkGain, memory_order_relaxed);
+    float t;
+    memcpy(&t, &bits, 4);
+    float from = rec->spkCur;
+    if (t == 1.0f && from == 1.0f) return;
+    for (uint32_t b = 0; b < out->mNumberBuffers; b++) {
+        uint32_t ch = out->mBuffers[b].mNumberChannels;
+        float *x = (float *)out->mBuffers[b].mData;
+        for (uint32_t i = 0; i < frames; i++) {
+            float g = from + (t - from) * (float)(i + 1) / (float)frames;
+            for (uint32_t c = 0; c < ch; c++) x[i * ch + c] *= g;
+        }
+    }
+    rec->spkCur = t;
+}
 static _Atomic uint32_t mxbDebug;
 static _Atomic uint32_t mxbHold;                        // frames
 static _Atomic uint32_t mxbCeiling, mxbRel, mxbLimitOn; // limiter params as the RT side reads them (float bits; bool)
@@ -226,6 +258,7 @@ static OSStatus mxbIOProc(MXBAudioObjectID dev, const AudioTimeStamp *now, const
                           AudioBufferList *out, const AudioTimeStamp *outTime, void *client) {
     MXBRecord *rec = client;
     OSStatus r = rec->origProc(dev, now, in, inTime, out, outTime, rec->origClientData);
+    if (rec->speaker && out && mxBoostSamplesOK(out)) mxbSpeakerGain(rec, out); // before the limiter: it sees the real level
     if (!atomic_load_explicit(&mxbActive, memory_order_relaxed)) {
         rec->state.primed = 0;
         if (out && atomic_load_explicit(&mxbDebug, memory_order_relaxed) && mxBoostSamplesOK(out)) {
@@ -347,6 +380,8 @@ static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *cl
     rec->origProc = proc;
     rec->origClientData = client;
     rec->deviceID = dev;
+    rec->speaker = [uid isEqualToString:@"VirtualAudioDevice_SpeakerAlert"];
+    rec->spkCur = 1.0f;
     mxbStoreF(&rec->minLim, 1.0f);
     @synchronized (mxbLock) { [mxbRecs addObject:[NSValue valueWithPointer:rec]]; }
     blog(@"BOOST wrap dev=%u kind=media uid=%@ name=%@ format=%@", dev, uid, name ?: @"?", format);

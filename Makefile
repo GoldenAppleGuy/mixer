@@ -38,7 +38,7 @@ endif
 include $(THEOS_MAKE_PATH)/tweak.mk
 
 ifneq ($(SIM),1)
-# app: inside media apps; audio: audiomxd (iOS 17+); audio15/audio14: mediaserverd (iOS 14-16); ctl: mixerctl
-SUBPROJECTS += app audio audio15 audio14 prefs ccmodule playermodule ctl
+# app: inside media apps; audio: audiomxd (iOS 17+); outputmodule: Output Volume modules (iOS 17+); audio15/audio14: mediaserverd (iOS 14-16); ctl: mixerctl
+SUBPROJECTS += app audio audio15 audio14 prefs ccmodule playermodule outputmodule ctl
 include $(THEOS_MAKE_PATH)/aggregate.mk
 endif

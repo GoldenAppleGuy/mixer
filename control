@@ -1,11 +1,11 @@
 Package: com.goldenappleguy.mixer
 Name: Mixer
-Version: 1.2.0~picker13
+Version: 1.1.0~c1
 Description: A Control Center player with a page for every app playing audio, a per-app volume mixer, and apps that play at the same time.
 Maintainer: GoldenAppleGuy
 Author: GoldenAppleGuy
 Icon: https://goldenappleguy.github.io/repo/icons/com.goldenappleguy.mixer.png
 Section: Tweaks
 Depends: mobilesubstrate, preferenceloader, com.opa334.ccsupport, firmware (>= 14.0)
-Conflicts: com.goldenappleguy.mediaswipe (<< 9.0), com.goldenappleguy.mediaswipe-app (<< 9.0), com.goldenappleguy.audioblend (<< 9.0), com.goldenappleguy.audioblendprobe15 (<< 9.0), com.goldenappleguy.audioblendprobe14 (<< 9.0), com.goldenappleguy.crdmix (<< 9.0), com.goldenappleguy.ccmediaprobe (<< 9.0), com.kingpuffdaddi.audiomix
+Conflicts: com.goldenappleguy.mediaswipe (<< 9.0), com.goldenappleguy.mediaswipe-app (<< 9.0), com.goldenappleguy.audioblend (<< 9.0), com.goldenappleguy.audioblendprobe15 (<< 9.0), com.goldenappleguy.audioblendprobe14 (<< 9.0), com.goldenappleguy.crdmix (<< 9.0), com.goldenappleguy.ccmediaprobe (<< 9.0), com.kingpuffdaddi.audiomix, com.goldenappleguy.multiprobe
 Replaces: com.goldenappleguy.mediaswipe (<< 9.0), com.goldenappleguy.mediaswipe-app (<< 9.0), com.goldenappleguy.audioblend (<< 9.0), com.goldenappleguy.audioblendprobe15 (<< 9.0), com.goldenappleguy.audioblendprobe14 (<< 9.0), com.goldenappleguy.crdmix (<< 9.0), com.goldenappleguy.ccmediaprobe (<< 9.0), com.kingpuffdaddi.audiomix

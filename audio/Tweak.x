@@ -724,6 +724,8 @@ static void mixCycle(void) {
     }
 }
 
+#import "Outputs.h"
+
 static void mixerStart(void) {
     id mgr = mixMgr();
     mixerAPI = mgr && [mgr respondsToSelector:@selector(copyMXCoreSessionList)] &&
@@ -759,6 +761,8 @@ static void mixerStart(void) {
         MXImage im;
         if (!mxMediaExperience(&im, NULL)) { blog(@"build %s: MediaExperience not readable", build); return; }
         void *fn = mxFindShouldInterrupt(&im);
+        mkdir(MIXDIR, 0777);
+        mxOutputsInstall(&im);
         free((void *)im.starts);
         if (!fn) { blog(@"build %s: CMSUtility_ShouldInterrupt not found", build); return; }
         mkdir(MIXDIR, 0777); // for the hook guards
