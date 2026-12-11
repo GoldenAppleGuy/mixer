@@ -9,6 +9,7 @@
 #import <sys/stat.h>
 #import <unistd.h>
 #import <notify.h>
+#import <sys/sysctl.h>
 #import <mach/mach.h>
 
 #if TARGET_OS_SIMULATOR // simulator test build (make SIM=1): /var/mobile isn't there, so a host folder
@@ -1863,6 +1864,75 @@ static void msRestoreSpeakerVolume(void) {
         mslog(@"OUTPUT speaker volume restored to %.0f%%", [v floatValue] * 100);
     }
 }
+// ---- audio self-heal. Mixer's audio part loads when the audio daemon starts. If the daemon restarted while tweaks were
+// off (safe mode), it runs without it until it restarts again: no mixing, no per-app volume. The audio part publishes
+// its daemon's pid; when the running daemon isn't that one on two checks in a row, SpringBoard (same user) stops it
+// once and iOS starts it again, with Mixer. Never while audio plays; at most once per daemon and twice per SpringBoard.
+#define MSAUDIOPID "com.goldenappleguy.mixer.audio.pid"
+static BOOL msAudioMissing; // main thread: shown in the mixer
+static const char *msAudioDaemonName(void) { return access("/usr/libexec/audiomxd", F_OK) == 0 ? "audiomxd" : "mediaserverd"; }
+static int msAudioDaemonPID(void) {
+    const char *want = msAudioDaemonName();
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0};
+    size_t len = 0;
+    if (sysctl(mib, 4, NULL, &len, NULL, 0) != 0 || !len) return 0;
+    len += len / 4;
+    struct kinfo_proc *procs = malloc(len);
+    if (!procs) return 0;
+    int found = 0;
+    if (sysctl(mib, 4, procs, &len, NULL, 0) == 0)
+        for (size_t i = 0; i < len / sizeof *procs; i++)
+            if (!strncmp(procs[i].kp_proc.p_comm, want, MAXCOMLEN)) { found = procs[i].kp_proc.p_pid; break; }
+    free(procs);
+    return found;
+}
+static void msSetAudioMissing(BOOL missing) {
+    if (msAudioMissing == missing) return;
+    msAudioMissing = missing;
+    if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(rebuild)];
+}
+static void msAudioHealthCheck(void) {
+    static int tok;
+    if (!tok && notify_register_check(MSAUDIOPID, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
+    uint64_t loaded = 0;
+    notify_get_state(tok, &loaded);
+    int daemon = msAudioDaemonPID();
+    static int suspect;
+    if (daemon <= 0 || (uint64_t)daemon == loaded) {
+        if (msAudioMissing) mslog(@"AUDIO %s (pid %d) has Mixer's audio part again", msAudioDaemonName(), daemon);
+        msSetAudioMissing(NO);
+        suspect = 0;
+        return;
+    }
+    if (suspect != daemon) { suspect = daemon; return; } // seen once: may be a daemon still starting
+    msSetAudioMissing(YES);
+    static NSMutableSet *tried;
+    static int tries;
+    if (!tried) tried = [NSMutableSet set];
+    if ([tried containsObject:@(daemon)] || tries >= 2) {
+        static int reported;
+        if (reported != daemon) { reported = daemon; mslog(@"AUDIO %s (pid %d) runs without Mixer's audio part; not restarting it again", msAudioDaemonName(), daemon); }
+        return;
+    }
+    if (AVAudioSession.sharedInstance.otherAudioPlaying) {
+        static int waited;
+        if (waited != daemon) { waited = daemon; mslog(@"AUDIO %s (pid %d) runs without Mixer's audio part: restart waits until nothing plays", msAudioDaemonName(), daemon); }
+        return;
+    }
+    tries++;
+    [tried addObject:@(daemon)];
+    int r = kill(daemon, SIGTERM);
+    mslog(@"AUDIO %s (pid %d, Mixer's was %llu) runs without Mixer's audio part: restarted it%@", msAudioDaemonName(), daemon, loaded,
+          r == 0 ? @"" : [NSString stringWithFormat:@" FAILED (errno %d)", errno]);
+}
+static void msStartAudioHealth(void) {
+    static dispatch_source_t timer; // static: releasing a resumed source cancels it
+    if (timer) return;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 0), 30 * NSEC_PER_SEC, 5 * NSEC_PER_SEC);
+    dispatch_source_set_event_handler(timer, ^{ @autoreleasepool { msAudioHealthCheck(); } });
+    dispatch_resume(timer);
+}
 static NSString *msAppOutput(NSString *app) {
     if (!app) return nil;
     id v = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE][app];
@@ -2689,6 +2759,15 @@ static void msOpenApp(NSString *b) {
     CGFloat w = self.bounds.size.width;
     if (w < 100) return;
     CGFloat y = 10;
+    if (msAudioMissing) { // the audio daemon runs without Mixer: volumes and mixing don't apply
+        UILabel *note = [[UILabel alloc] initWithFrame:CGRectMake(12, y, w - 24, 18)];
+        note.text = @"Mixer audio is not running";
+        note.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+        note.textAlignment = NSTextAlignmentCenter;
+        note.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+        [self.rowsContent addSubview:note];
+        y += 24;
+    }
     if (!self.rowsData.count) {
         UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(0, y + 20, w, 40)];
         empty.text = @"No active audio sessions";
@@ -4132,6 +4211,7 @@ static void resolveMediaRemote(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             msWriteBoostPlist();
             msRestoreSpeakerVolume();
+            msStartAudioHealth();
         });
         int prefsToken;
         notify_register_dispatch("com.goldenappleguy.mixer/changed", &prefsToken, dispatch_get_main_queue(), ^(int t) {

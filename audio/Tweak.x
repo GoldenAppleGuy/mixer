@@ -756,6 +756,8 @@ static void mixerStart(void) {
 %ctor {
     @autoreleasepool {
         if (!mxInAudioDaemon() || mxAudioGeneration() != 17) return; // iOS 14-16: MixerAudio15/14 in mediaserverd
+        // loaded here: SpringBoard compares this with the running audio daemon (audio started without Mixer = restart it)
+        { static int pidTok; if (notify_register_check("com.goldenappleguy.mixer.audio.pid", &pidTok) == NOTIFY_STATUS_OK) { notify_set_state(pidTok, (uint64_t)getpid()); notify_post("com.goldenappleguy.mixer.audio.pid"); } }
         char build[32] = {0};
         size_t len = sizeof build - 1;
         sysctlbyname("kern.osversion", build, &len, NULL, 0);

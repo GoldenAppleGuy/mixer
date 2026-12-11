@@ -372,6 +372,8 @@ static void trackAndKick(id s, BOOL keep) {
 %ctor {
     @autoreleasepool {
         if (!mxInAudioDaemon() || mxAudioGeneration() != 15) return; // iOS 14: MixerAudio14, iOS 17+: MixerAudio
+        // loaded here: SpringBoard compares this with the running audio daemon (audio started without Mixer = restart it)
+        { static int pidTok; if (notify_register_check("com.goldenappleguy.mixer.audio.pid", &pidTok) == NOTIFY_STATUS_OK) { notify_set_state(pidTok, (uint64_t)getpid()); notify_post("com.goldenappleguy.mixer.audio.pid"); } }
         logq = dispatch_queue_create("mixer.audio.log", DISPATCH_QUEUE_SERIAL);
         for (NSString *d in @[@"/var/mobile/Library/Caches/com.apple.mediaserverd", @"/private/var/tmp"]) {
             if ([@"x" writeToFile:[d stringByAppendingPathComponent:@"mixer-audio.writetest"] atomically:NO encoding:NSUTF8StringEncoding error:nil]) { logDir = d; break; }
