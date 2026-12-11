@@ -717,6 +717,9 @@ static void mixCycle(void) {
         }
         // the output stage only limits: the sessions are already at their levels. With the limiter off it does nothing.
         mxBoostSetState(anyBoost && bs.limit, access(BOOSTDEBUG, F_OK) == 0, bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs, bs.loudness);
+        // any session started or stopped, alarms and ringtones too (they aren't in the published list): look at the
+        // speaker output, so an alarm gets full level while the speaker is already playing
+        mxoKick();
         mixerWasOff = off;
         lastVolumes = vols;
         NSData *data = [NSPropertyListSerialization dataWithPropertyList:out format:NSPropertyListBinaryFormat_v1_0 options:0 error:nil];
@@ -724,7 +727,6 @@ static void mixCycle(void) {
             lastSessionsData = data;
             [data writeToFile:@(SESFILE) atomically:YES];
             notify_post(SESNOTE);
-            mxoKick(); // the session list changed (one started or stopped): look at the speaker output
         }
     }
 }
