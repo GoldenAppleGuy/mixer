@@ -61,6 +61,7 @@ static NSString *const kSysVolNote = @"AVSystemController_SystemVolumeDidChangeN
     UIStackView *_menu;
     BOOL _expanded;
     BOOL _speakerActive;
+    NSString *_glyphSymbol;
     int _volToken, _activeToken, _activeWatch, _changedWatch;
     MPVolumeController *_mpv;
 }
@@ -138,6 +139,19 @@ static BOOL speakerSupported(void) { return NSProcessInfo.processInfo.operatingS
     return AVAudioSession.sharedInstance.outputVolume;
 }
 
+// SF Symbols carry baseline and alignment offsets, and wide ones (AirPods, a car) aren't square: the slider showed
+// them off centre. Drawn into a square canvas centred on the symbol itself, every glyph sits in the middle.
+static UIImage *OVCenteredGlyph(UIImage *img) {
+    if (!img) return nil;
+    CGSize z = img.size;
+    CGFloat side = ceil(MAX(z.width, z.height));
+    UIGraphicsImageRendererFormat *f = [UIGraphicsImageRendererFormat preferredFormat];
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side) format:f];
+    UIImage *out = [r imageWithActions:^(UIGraphicsImageRendererContext *c) {
+        [img drawInRect:CGRectMake((side - z.width) / 2, (side - z.height) / 2, z.width, z.height)];
+    }];
+    return [out imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+}
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.view.clipsToBounds = NO; // the stock slider stretches past its frame when pulled beyond the ends
@@ -194,7 +208,10 @@ static BOOL speakerSupported(void) { return NSProcessInfo.processInfo.operatingS
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:22 weight:UIImageSymbolWeightSemibold];
     NSString *sym = !spk ? self.routeSymbol : @"iphone.gen3";
     UIImage *img = [UIImage systemImageNamed:sym withConfiguration:cfg] ?: [UIImage systemImageNamed:spk ? @"iphone" : @"speaker.wave.2.fill" withConfiguration:cfg];
-    [_slider setGlyphImage:[img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    if (![sym isEqualToString:_glyphSymbol]) {
+        _glyphSymbol = sym;
+        [_slider setGlyphImage:OVCenteredGlyph(img)];
+    }
     if (!_slider.isEditingValue) [_slider setValue:spk ? self.speakerVolume : self.systemVolume animated:animated];
 
     if (_expanded) [self buildMenu];
@@ -274,7 +291,10 @@ static BOOL speakerSupported(void) { return NSProcessInfo.processInfo.operatingS
 // ---- CCUIContentModuleContentViewController ----
 - (CGFloat)preferredExpandedContentHeight { return 230; }
 - (CGFloat)preferredExpandedContentWidth { return MIN(UIScreen.mainScreen.bounds.size.width - 64, 340); }
-- (BOOL)providesOwnPlatter { return NO; }
+// The slider draws its own background, like the stock Brightness slider. With Control Center's platter behind it as
+// well, the bar looked darker than Brightness and the platter's outline stood still while a hold stretched the slider.
+// Expanded, the output list sits on Control Center's dimmed backdrop, like Brightness's expanded view.
+- (BOOL)providesOwnPlatter { return YES; }
 - (BOOL)shouldBeginTransitionToExpandedContentModule { return OVPIN == 0; }
 - (void)willTransitionToExpandedContentMode:(BOOL)expanded {
     _expanded = expanded;
