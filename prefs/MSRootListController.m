@@ -263,8 +263,8 @@ static int MSPlayerModuleAdded(void) {
 }
 static NSString *MSPlayerModuleFooter(void) {
     switch (MSPlayerModuleAdded()) {
-        case 1: return MSLocalized(@"Mixer Player is in Control Center. It has the player pages and volume mixer.");
-        case 0: return MSLocalized(@"Mixer Player isn't in Control Center yet. Add it there to get the player pages and volume mixer.");
+        case 1: return MSLocalized(@"Mixer Player is in Control Center. It has the player pages and volume mixer. The output volume modules each set the level of one output.");
+        case 0: return MSLocalized(@"Mixer Player isn't in Control Center yet. Add it there to get the player pages and volume mixer. The output volume modules each set the level of one output.");
         default: return nil; // keep the plist's general footer
     }
 }
