@@ -53,9 +53,6 @@ static Boolean (*pSendCommandToApp)(unsigned int cmd, CFDictionaryRef options, v
 typedef void (^MRAnyBlock)(id x);
 static void (*pSetOverriddenNowPlayingApplication)(NSString *bundleID);
 static NSString *overriddenBundle;
-// the app Mixer sent to an AirPlay device: it stays Now Playing while there, because the device shows (and its remote
-// controls) the phone's Now Playing app
-static NSString *msTVApp;
 static Boolean (*pSendCommandToPlayerWithResult)(unsigned int cmd, NSDictionary *opts, id path, unsigned long appOptions, dispatch_queue_t queue, MRResultBlock block);
 static Boolean (*pSendCommandToPlayer)(unsigned int cmd, NSDictionary *opts, id path, unsigned long appOptions, dispatch_queue_t queue, void (^block)(unsigned int err, id statuses));
 static Boolean msSendCommandToPlayerOld(unsigned int cmd, NSDictionary *opts, id path, unsigned long appOptions, dispatch_queue_t queue, MRResultBlock block) {
@@ -86,8 +83,6 @@ static dispatch_queue_t mrq;
 static NSArray<NSDictionary *> *appList;
 static BOOL msStarted; // set once %ctor got through its checks (guards refreshAppList)
 static BOOL ccVisible;
-static BOOL msMultiOutput(void);
-static void msDiscoverRoutes(void);
 static NSMutableDictionary *pressedState; // bundle -> @[@(1 playing|2 paused), @(time)] from the last press
 static NSDictionary *sessionPlaying;
 static NSString *ccHead; // page 0 app for this Control Center opening (captured once, cleared on close)
@@ -558,7 +553,6 @@ static uint64_t appState(NSString *bundle) {
 static void applyOverride(NSString *bundle) {
     if (!pSetOverriddenNowPlayingApplication) return;
     if (bundle && access(OVERRIDEOFF, F_OK) == 0) bundle = nil;
-    if (msTVApp) bundle = msTVApp;
     if ((bundle == overriddenBundle) || [bundle isEqualToString:overriddenBundle]) return;
     @try {
         // an app playing through Apple's MediaPlayer service is Now Playing as the service
@@ -1008,7 +1002,6 @@ static void msPublishPlaying(NSSet *now) {
     }
 }
 
-static void msAirPlayTick(void);
 static void soloEvaluate(void) {
     if (msOff()) return;
     NSArray *sessions = msLoadSessions();
@@ -1039,7 +1032,6 @@ static void soloEvaluate(void) {
     }
     NSMutableSet *now = [NSMutableSet setWithArray:playing.allKeys];
     msPublishPlaying(now);
-    msAirPlayTick(); // the app on an AirPlay device stays Now Playing; Mixer's AirPlay mode ends when AirPlay is picked away
     if (!soloPlayingBefore) soloPlayingBefore = [NSMutableSet set];
     if (!soloLastPlayingAt) soloLastPlayingAt = [NSMutableDictionary dictionary];
     NSTimeInterval nowT = NSDate.date.timeIntervalSince1970;
@@ -1748,8 +1740,7 @@ static void msAddUnityNotch(UISlider *s) {
 @end
 
 // ---- per-app output (1.2 prototype). Mixer's audiomxd side (MultiProbe for now) reads outputs.plist
-// { displayID: "speaker" | "local" } and moves the app's audio live; no entry = the app follows the phone's output.
-// "local" = the phone's own output while its media plays on an Apple TV or HomePod (iOS moves only the media output).
+// { displayID: "speaker" } and moves the app's audio live; no entry = the app follows the phone's output.
 #define MSOUTFILE "/var/mobile/Library/Caches/com.apple.audiomxd/outputs.plist"
 #define MSOUTNOTE "com.goldenappleguy.multiprobe.outputs"
 static NSString *const MSAppOutputsChanged = @"MSAppOutputsChanged";
@@ -1800,155 +1791,13 @@ static NSString *msRouteName(void) {
     if (msRouteIsBuiltIn()) return @"iPhone";
     return msRouteLabel() ?: msRoutePort().portName ?: @"Headphones";
 }
-static NSString *msPortSymbol(AVAudioSessionPortDescription *o);
 static NSString *msRouteSymbol(void) {
     if (msRouteIsAirPlay()) {
         NSString *l = msRouteLabel().lowercaseString;
         return [l containsString:@"tv"] ? @"appletv.fill" : [l containsString:@"homepod"] ? @"homepod.fill" : @"airplayaudio";
     }
     if (msRouteIsBuiltIn()) return @"iphone.gen3";
-    return msPortSymbol(msRoutePort());
-}
-// the phone's own output while its media plays on AirPlay: an Apple TV or HomePod takes only the media output, the
-// rest of the phone (SpringBoard's session included) stays on this port. nil when that is the iPhone itself.
-static AVAudioSessionPortDescription *msLocalPort(void) {
-    if (!msRouteIsAirPlay()) return nil;
     AVAudioSessionPortDescription *o = msRoutePort();
-    if (!o || [o.portType isEqualToString:AVAudioSessionPortAirPlay] || [o.portType isEqualToString:AVAudioSessionPortBuiltInSpeaker]
-        || [o.portType isEqualToString:AVAudioSessionPortBuiltInReceiver]) return nil;
-    return o;
-}
-// ---- AirPlay as one more output (needs MultiProbe 0.8.2). Picking an Apple TV or HomePod for one app: Mixer picks
-// it for the phone's media (iOS then moves only the media output there; the rest of the phone stays put) and writes
-// "__media" = "local" so the other media apps stay on the phone's own output. The app's rule is "airplay".
-@interface MPAVRoute : NSObject
-- (NSString *)routeName; - (NSString *)routeUID; - (BOOL)isPicked; - (BOOL)isAirPlayRoute; - (BOOL)isDeviceRoute;
-@end
-@interface MPAVRoutingController : NSObject
-- (instancetype)initWithName:(NSString *)n;
-- (void)setDiscoveryMode:(NSInteger)m;
-- (NSArray *)availableRoutes;
-- (void)fetchAvailableRoutesWithCompletionHandler:(void (^)(NSArray *))h;
-- (BOOL)pickRoute:(MPAVRoute *)r;
-- (MPAVRoute *)pickedRoute;
-@end
-static MPAVRoutingController *msRouting(void) {
-    static MPAVRoutingController *rc; static dispatch_once_t once;
-    dispatch_once(&once, ^{ Class k = NSClassFromString(@"MPAVRoutingController"); rc = k ? [[k alloc] initWithName:@"Mixer"] : nil; });
-    return rc;
-}
-// discovery runs while a menu or Control Center may want the list; stops a minute after the last request
-static void msDiscoverRoutes(void) {
-    static NSUInteger gen;
-    MPAVRoutingController *rc = msRouting();
-    if (!rc) return;
-    [rc setDiscoveryMode:3];
-    [rc fetchAvailableRoutesWithCompletionHandler:^(NSArray *r) {}];
-    NSUInteger mine = ++gen;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ if (mine == gen) [rc setDiscoveryMode:0]; });
-}
-static NSArray<MPAVRoute *> *msAirPlayRoutes(void) {
-    NSMutableArray *out = [NSMutableArray array];
-    for (MPAVRoute *r in [msRouting() availableRoutes]) if ([r respondsToSelector:@selector(isAirPlayRoute)] && r.isAirPlayRoute && r.routeName.length) [out addObject:r];
-    return out;
-}
-static NSString *msAirPlaySymbol(NSString *name) {
-    NSString *l = name.lowercaseString;
-    return [l containsString:@"tv"] || [l containsString:@"living room"] ? @"appletv.fill" : [l containsString:@"homepod"] ? @"homepod.fill" : @"airplayaudio";
-}
-static NSDictionary *msOutputs(void) { return [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] ?: @{}; }
-static BOOL msMediaLocal(void) { return [msOutputs()[@"__media"] isEqual:@"local"]; }
-static void applyOverride(NSString *bundle);
-static NSSet *msPlayingBundles(void);
-// is the phone's media on an AirPlay device? MediaPlayer's picked route when it knows one (the volume label can
-// blank out for a moment), else the label
-static int msMediaOnAirPlay(void) { // 1 yes, 0 no, -1 unknown
-    MPAVRoute *r = [msRouting() pickedRoute];
-    if (r) return r.isAirPlayRoute ? 1 : 0;
-    return msRouteIsAirPlay() ? 1 : -1;
-}
-// The app on the AirPlay device stays Now Playing: the device shows the phone's Now Playing app and its remote
-// controls it. On the device: in Mixer's mode the playing "airplay" apps, otherwise the playing apps with no rule.
-static void msUpdateTVApp(NSDictionary *d) {
-    NSString *tv = nil;
-    if (msMediaOnAirPlay() == 1) {
-        BOOL mode = [d[@"__media"] isEqual:@"local"];
-        NSMutableArray *on = [NSMutableArray array];
-        for (NSString *b in msPlayingBundles()) {
-            id rule = d[b];
-            if (mode ? [rule isEqual:@"airplay"] : rule == nil) [on addObject:b];
-        }
-        tv = msTVApp && [on containsObject:msTVApp] ? msTVApp : [on sortedArrayUsingSelector:@selector(compare:)].firstObject;
-    }
-    if ((tv == msTVApp) || [tv isEqualToString:msTVApp]) return;
-    BOOL had = msTVApp != nil;
-    msTVApp = [tv copy];
-    mslog(@"OUTPUT Now Playing kept on %@ (AirPlay)", tv ?: @"nothing");
-    if (tv) applyOverride(tv);
-    else if (had) applyOverride(nil); // Mixer's usual Now Playing rules take over again
-}
-static void msEditOutputs(void (^edit)(NSMutableDictionary *d)) {
-    NSMutableDictionary *d = [msOutputs() mutableCopy];
-    edit(d);
-    [d writeToFile:@MSOUTFILE atomically:YES];
-    notify_post(MSOUTNOTE);
-    msUpdateTVApp(d);
-    // the route switch that follows takes a moment (and apps restart their audio): look again after it settles
-    for (double t = 1.5; t <= 6; t *= 2)
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(t * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ msUpdateTVApp(msOutputs()); });
-    [NSNotificationCenter.defaultCenter postNotificationName:MSAppOutputsChanged object:nil];
-}
-static BOOL msAnyAirPlayApp(NSDictionary *d) { for (NSString *k in d) if ([d[k] isEqual:@"airplay"]) return YES; return NO; }
-// the phone's own device route (AirPods, headphones or the iPhone) in MediaPlayer's list
-static MPAVRoute *msDeviceRoute(void) {
-    AVAudioSessionPortDescription *o = msRoutePort();
-    MPAVRoute *iphone = nil;
-    for (MPAVRoute *r in [msRouting() availableRoutes]) {
-        if (r.isAirPlayRoute || !r.isDeviceRoute) continue;
-        if (o.UID.length && [r.routeUID isEqualToString:o.UID]) return r;
-        if (o.portName.length && [r.routeName isEqualToString:o.portName]) return r;
-        if ([r.routeUID isEqualToString:@"Speaker"]) iphone = r;
-    }
-    return iphone;
-}
-static void msSendToAirPlay(NSString *app, MPAVRoute *route) {
-    msEditOutputs(^(NSMutableDictionary *d) {
-        if (!msRouteIsAirPlay() || [d[@"__media"] isEqual:@"local"]) d[@"__media"] = @"local"; // others stay on the phone's own output
-        d[app] = @"airplay";
-    });
-    BOOL ok = route.isPicked ? YES : [msRouting() pickRoute:route];
-    mslog(@"OUTPUT %@ -> %@ (picked %d)", app, route.routeName, ok);
-}
-// an app leaves the AirPlay device: once none is left there, the phone's media comes back and Mixer's mode ends
-static void msLeaveAirPlay(NSString *app, NSString *rule) {
-    NSDictionary *cur = msOutputs();
-    BOOL wasMode = [cur[@"__media"] isEqual:@"local"];
-    NSMutableDictionary *after = [cur mutableCopy];
-    if (rule) after[app] = rule; else [after removeObjectForKey:app];
-    if (wasMode && !msAnyAirPlayApp(after)) {
-        MPAVRoute *home = msDeviceRoute();
-        BOOL ok = home ? [msRouting() pickRoute:home] : NO;
-        mslog(@"OUTPUT AirPlay mode ends: back to %@ (%d)", home.routeName, ok);
-        [after removeObjectForKey:@"__media"];
-    }
-    msEditOutputs(^(NSMutableDictionary *d) { [d setDictionary:after]; });
-    mslog(@"OUTPUT %@ -> %@", app, rule ?: @"phone output");
-}
-// Mixer's mode is stale once the phone's media is no longer on AirPlay (picked away in Control Center)
-static void msCheckAirPlayMode(void) {
-    if (!msMediaLocal() || msMediaOnAirPlay() != 0) return;
-    msEditOutputs(^(NSMutableDictionary *d) {
-        [d removeObjectForKey:@"__media"];
-        for (NSString *k in d.allKeys) if ([d[k] isEqual:@"airplay"]) [d removeObjectForKey:k];
-    });
-    mslog(@"OUTPUT AirPlay mode cleared (media route changed)");
-}
-static void msAirPlayTick(void) {
-    if (!msMultiOutput()) return;
-    msCheckAirPlayMode();
-    msUpdateTVApp(msOutputs());
-}
-static NSString *msPortSymbol(AVAudioSessionPortDescription *o) {
     NSString *n = o.portName.lowercaseString ?: @"";
     if ([n containsString:@"airpods max"]) return @"airpodsmax";
     if ([n containsString:@"airpods pro"]) return @"airpodspro";
@@ -2040,21 +1889,14 @@ static UIButton *msFindButton(UIView *v) {
 - (void)setApp:(NSString *)app { _app = [app copy]; [self setupAppMenu]; }
 - (void)setAppProvider:(NSString *(^)(void))p { _appProvider = [p copy]; [self setupAppMenu]; }
 // With the audiomxd part installed, a tap opens a menu: the phone's output, iPhone Speaker (when the phone plays
-// somewhere else), the phone's own output (when its media is on an Apple TV or HomePod), and Other Outputs (iOS's picker, for the whole phone). Without it, a tap opens iOS's picker as before.
+// somewhere else), and Other Outputs (iOS's picker, for the whole phone). Without it, a tap opens iOS's picker as before.
 - (void)setupAppMenu {
     if (!msMultiOutput()) return;
     __weak MSOutputButton *weakSelf = self;
     if (@available(iOS 15.0, *)) { // the menu is built each time it opens (uncached deferred element)
         UIDeferredMenuElement *items = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
             MSOutputButton *me = weakSelf;
-            if (!me) { done(@[]); return; }
-            // AirPlay devices: discovery starts when Control Center opens; if none is known yet, give it a moment
-            msDiscoverRoutes();
-            if (msAirPlayRoutes().count) { done([me menuItems]); return; }
-            __block BOOL sent = NO;
-            void (^finish)(void) = ^{ if (sent) return; sent = YES; MSOutputButton *m = weakSelf; done(m ? [m menuItems] : @[]); };
-            [msRouting() fetchAvailableRoutesWithCompletionHandler:^(NSArray *r) { dispatch_async(dispatch_get_main_queue(), ^{ if (msAirPlayRoutes().count) finish(); }); }];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), finish);
+            done(me ? [me menuItems] : @[]);
         }];
         self.menu = [UIMenu menuWithTitle:@"" children:@[items]];
     } else return;
@@ -2066,47 +1908,17 @@ static UIButton *msFindButton(UIView *v) {
 - (NSArray<UIMenuElement *> *)menuItems {
     NSString *app = [self currentApp];
     if (!app) return @[];
-    msCheckAirPlayMode();
-    msDiscoverRoutes();
-    NSString *rule = msAppOutput(app);
-    BOOL mode = msMediaLocal(); // Mixer sent one or more apps to an AirPlay device; the rest stay on the phone's own output
-    BOOL speaker = [rule isEqualToString:@"speaker"];
-    BOOL airplay = [rule isEqualToString:@"airplay"];
+    BOOL speaker = [msAppOutput(app) isEqualToString:@"speaker"];
     BOOL builtIn = msRouteIsBuiltIn();
-    AVAudioSessionPortDescription *local = msLocalPort();
-    BOOL onLocal = local && [rule isEqualToString:@"local"];
-    NSString *mediaName = msRouteIsAirPlay() ? msRouteLabel() : nil; // the AirPlay device the phone's media is on
     NSMutableArray *items = [NSMutableArray array];
-    // the phone's output: in Mixer's AirPlay mode that is the phone's own output, otherwise wherever its media plays
-    NSString *phoneTitle = mode ? (local.portName ?: @"iPhone") : msRouteName();
-    NSString *phoneSym = mode ? (local ? msPortSymbol(local) : @"iphone.gen3") : msRouteSymbol();
-    UIAction *route = [UIAction actionWithTitle:phoneTitle image:[UIImage systemImageNamed:phoneSym] identifier:nil handler:^(UIAction *a) {
-        if (airplay) msLeaveAirPlay(app, nil); else msSetAppOutput(app, nil);
-    }];
-    route.state = speaker || airplay || onLocal ? UIMenuElementStateOff : UIMenuElementStateOn;
+    UIAction *route = [UIAction actionWithTitle:msRouteName() image:[UIImage systemImageNamed:msRouteSymbol()] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, nil); }];
+    route.state = speaker && !builtIn ? UIMenuElementStateOff : UIMenuElementStateOn;
     if (@available(iOS 15.0, *)) route.subtitle = @"Phone Output";
     [items addObject:route];
-    // media on an Apple TV or HomePod (picked in Control Center): the phone's own output as a choice
-    if (local && !mode) {
-        UIAction *own = [UIAction actionWithTitle:local.portName ?: @"Headphones" image:[UIImage systemImageNamed:msPortSymbol(local)] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, @"local"); }];
-        own.state = onLocal ? UIMenuElementStateOn : UIMenuElementStateOff;
-        [items addObject:own];
-    }
-    if (!builtIn || mode) {
-        UIAction *spk = [UIAction actionWithTitle:@"iPhone Speaker" image:[UIImage systemImageNamed:@"iphone.gen3"] identifier:nil handler:^(UIAction *a) {
-            if (airplay) msLeaveAirPlay(app, @"speaker"); else msSetAppOutput(app, @"speaker");
-        }];
+    if (!builtIn) {
+        UIAction *spk = [UIAction actionWithTitle:@"iPhone Speaker" image:[UIImage systemImageNamed:@"iphone.gen3"] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, @"speaker"); }];
         spk.state = speaker ? UIMenuElementStateOn : UIMenuElementStateOff;
         [items addObject:spk];
-    }
-    // AirPlay devices, each like one more output (one device at a time: the phone's media goes there)
-    for (MPAVRoute *r in msAirPlayRoutes()) {
-        if (!mode && [r.routeName isEqualToString:mediaName]) continue; // already the phone output row
-        BOOL here = airplay && [r.routeName isEqualToString:mediaName];
-        UIAction *ap = [UIAction actionWithTitle:r.routeName image:[UIImage systemImageNamed:msAirPlaySymbol(r.routeName)] identifier:nil handler:^(UIAction *a) { msSendToAirPlay(app, r); }];
-        ap.state = here ? UIMenuElementStateOn : UIMenuElementStateOff;
-        if (@available(iOS 15.0, *)) ap.subtitle = @"AirPlay";
-        [items addObject:ap];
     }
     __weak MSOutputButton *weakSelf = self;
     UIAction *other = [UIAction actionWithTitle:@"Other Outputs" image:[UIImage systemImageNamed:@"airplayaudio"] identifier:nil handler:^(UIAction *a) {
@@ -2116,16 +1928,12 @@ static UIButton *msFindButton(UIView *v) {
     [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:@[other]]];
     return items;
 }
-// the glyph shows where the app plays when that isn't the phone's output
+// the glyph shows an iPhone while the app plays on the speaker and something else is the phone's output
 - (void)refreshGlyph {
     NSString *app = [self currentApp];
-    NSString *rule = app ? msAppOutput(app) : nil;
-    BOOL speaker = [rule isEqualToString:@"speaker"] && (!msRouteIsBuiltIn() || msMediaLocal());
-    AVAudioSessionPortDescription *local = [rule isEqualToString:@"local"] ? msLocalPort() : nil;
-    NSString *air = [rule isEqualToString:@"airplay"] && msRouteIsAirPlay() ? msAirPlaySymbol(msRouteLabel()) : nil;
+    BOOL speaker = app && [msAppOutput(app) isEqualToString:@"speaker"] && !msRouteIsBuiltIn();
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:self.glyphSize ?: 18 weight:UIImageSymbolWeightSemibold];
-    NSString *sym = speaker ? @"iphone.gen3" : local ? msPortSymbol(local) : air ?: @"airplayaudio";
-    [self setImage:[UIImage systemImageNamed:sym withConfiguration:cfg] forState:UIControlStateNormal];
+    [self setImage:[UIImage systemImageNamed:speaker ? @"iphone.gen3" : @"airplayaudio" withConfiguration:cfg] forState:UIControlStateNormal];
 }
 - (void)tapped {
     if (self.showsMenuAsPrimaryAction) return; // the menu handles it
@@ -3732,7 +3540,6 @@ static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
 + (void)controlCenterWillPresent {
     mslog(@"MEM cc open %.1f MB", msFootprintMB());
     ccVisible = YES;
-    if (msMultiOutput()) msDiscoverRoutes(); // AirPlay devices for the output menus, ready before one opens
     refreshAppList();
 }
 + (void)controlCenterDidDismiss {
@@ -4027,7 +3834,6 @@ static void resolveMediaRemote(void) {
     pSetElapsedTime = (typeof(pSetElapsedTime))dlsym(h, "MRMediaRemoteSetElapsedTime");
     pSendCommandToApp = (typeof(pSendCommandToApp))dlsym(h, "MRMediaRemoteSendCommandToApp");
     pSetOverriddenNowPlayingApplication = (typeof(pSetOverriddenNowPlayingApplication))dlsym(h, "MRMediaRemoteSetOverriddenNowPlayingApplication");
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{ msUpdateTVApp(msOutputs()); });
     NSString *__unsafe_unretained *name = (NSString *__unsafe_unretained *)dlsym(h, "kMRMediaRemoteActivePlayerPathsDidChange");
     NSString *__unsafe_unretained *npinfo = (NSString *__unsafe_unretained *)dlsym(h, "kMRMediaRemoteNowPlayingInfoDidChangeNotification");
     if (npinfo && *npinfo) nowPlayingInfoNotificationName = *npinfo;
