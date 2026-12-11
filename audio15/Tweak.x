@@ -294,6 +294,7 @@ static void writeSessionList(void) {
             if (!d.length || [d isEqualToString:@"?"] || [d isEqualToString:@"-"]) continue;
             int pid = pidOf(s);
             if (pid <= 0 || (kill(pid, 0) != 0 && errno != EPERM)) continue; // EPERM = alive, just not ours
+            mxWatchExit(pid, listq, ^{ @try { writeSessionList(); } @catch (NSException *e) {} }); // the app quitting drops its row
             BOOL playing = flagOf(s, "isPlaying");
             NSMutableDictionary *row = [@{@"displayID": d, @"name": str(s, "clientName"), @"pid": @(pid),
                                           @"playing": @(playing ? 1 : 0), @"category": str(s, "audioCategory"),
@@ -425,12 +426,7 @@ static void trackAndKick(id s, BOOL keep) {
                 });
                 plog(@"volume on: %@/volumes.plist", logDir);
             }
-            // a timer keeps playing flags fresh and drops sessions of apps that quit
-            static dispatch_source_t t;
-            t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, listq);
-            dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
-            dispatch_source_set_event_handler(t, ^{ @autoreleasepool { @try { writeSessionList(); } @catch (NSException *e) {} } });
-            dispatch_resume(t);
+            // no timer: the session hooks, volume changes and apps quitting (mxWatchExit) drive the list
         }
         plog(@"hooked CMSUtility_ShouldInterrupt (mixing %@)", access([logDir stringByAppendingPathComponent:@"mix.off"].UTF8String, F_OK) == 0 ? @"off: log only" : @"on");
     }

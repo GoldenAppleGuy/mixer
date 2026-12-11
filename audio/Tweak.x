@@ -565,7 +565,6 @@ static int my_should(void *in, void *victim, uint64_t flag) {
 #define BOOSTDEBUG MIXDIR "boost.debug"  // exists = per-buffer boost stats in the log
 #import "Boost.h"
 
-static dispatch_source_t mixTimer; // static: releasing a resumed source cancels it
 static NSMapTable *duckSources; // weak session key -> strong MXDuckingSource
 static BOOL mixerWasOff = YES;
 static NSDictionary *lastVolumes;
@@ -639,6 +638,7 @@ static void mixCycle(void) {
                 if (!off) mixApplySession(s, target);
                 if (!off && target > 1.001f) anyBoost = YES;
                 int pid = sessionRealPID(s);
+                mxWatchExit(pid, mixq, ^{ mixKick(); }); // the app quitting takes its row away
                 NSMutableDictionary *row = [@{@"displayID": d, @"name": [s clientName] ?: @"",
                                  @"pid": @(pid), @"playing": @([s isPlaying] ? 1 : 0),
                                  @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : target)} mutableCopy];
@@ -750,10 +750,8 @@ static void mixerStart(void) {
     mixq = dispatch_queue_create("mixer.audio", DISPATCH_QUEUE_SERIAL);
     int token;
     notify_register_dispatch(VOLNOTE, &token, mixq, ^(int t) { mixCycle(); });
-    mixTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, mixq);
-    dispatch_source_set_timer(mixTimer, dispatch_time(DISPATCH_TIME_NOW, 1 * NSEC_PER_SEC), 15 * NSEC_PER_SEC, 1 * NSEC_PER_SEC); // fallback only: hooks drive the real updates
-    dispatch_source_set_event_handler(mixTimer, ^{ mixCycle(); });
-    dispatch_resume(mixTimer);
+    // no timer: session hooks, volume changes and apps quitting (mxWatchExit) drive every update
+    dispatch_async(mixq, ^{ @autoreleasepool { mixCycle(); } });
     blog(@"VOL mixer running");
 }
 

@@ -365,6 +365,30 @@ static int mxbFloatOutput(MXBAudioObjectID dev, AudioStreamBasicDescription *f) 
     return f->mFormatID == 'lpcm' && (f->mFormatFlags & 1 /* float */) && f->mBitsPerChannel == 32;
 }
 
+// Calls onExit (on q) when the process exits: the session lists drop a quit app's sessions on this instead of a
+// timer looking for them. Each pid is watched once while it lives.
+static __attribute__((unused)) void mxWatchExit(int pid, dispatch_queue_t q, void (^onExit)(void)) {
+    static NSMutableDictionary *watching;
+    static int failures;
+    if (pid <= 0 || !q || !onExit) return;
+    @synchronized ([NSProcessInfo processInfo]) {
+        if (!watching) watching = [NSMutableDictionary dictionary];
+        if (watching[@(pid)]) return;
+        dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_PROC, (uintptr_t)pid, DISPATCH_PROC_EXIT, q);
+        if (!src) {
+            if (failures++ < 3) blog(@"exit watch for pid %d not available", pid);
+            return;
+        }
+        watching[@(pid)] = src;
+        dispatch_source_set_event_handler(src, ^{
+            @synchronized ([NSProcessInfo processInfo]) { [watching removeObjectForKey:@(pid)]; }
+            dispatch_source_cancel(src);
+            @autoreleasepool { onExit(); }
+        });
+        dispatch_resume(src);
+    }
+}
+
 static dispatch_queue_t mxbQ(void);
 static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *client, MXBIOProcID *outID) {
     uintptr_t caller = mxbStrip(__builtin_return_address(0));

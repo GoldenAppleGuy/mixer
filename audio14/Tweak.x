@@ -240,6 +240,7 @@ static void applyVolume(void *s, NSValue *key, float target, BOOL playing, BOOL 
     duckedPlaying[key] = @(playing);
 }
 
+static void kick(void);
 static void writeSessionList(void) {
     BOOL volOn = postCmd && !switchOn(@"vol.off");
     BOOL reapply = !lastReapply || -lastReapply.timeIntervalSinceNow > 10; // the app or iOS may have unducked it
@@ -259,6 +260,7 @@ static void writeSessionList(void) {
             CFRelease((CFTypeRef)s);
             continue;
         }
+        mxWatchExit(pid, listq, ^{ kick(); }); // the app quitting drops its session
         @try {
             if (!isMedia(s)) continue;
             NSString *d = sDisplayID(s);
@@ -370,10 +372,6 @@ static long mx_setPlaying(void *s, int playing) {
         }
         MSHookFunction(mxSign(setPlaying), (void *)mx_setPlaying, (void **)&orig_setPlaying);
         plog(@"session list on: %@/sessions.plist", logDir);
-        static dispatch_source_t t;
-        t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, listq);
-        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC), 5 * NSEC_PER_SEC, NSEC_PER_SEC);
-        dispatch_source_set_event_handler(t, ^{ @autoreleasepool { @try { writeSessionList(); } @catch (NSException *e) {} } });
-        dispatch_resume(t);
+        // no timer: playing changes (cmsSetIsPlaying), volume changes and apps quitting (mxWatchExit) drive the list
     }
 }
