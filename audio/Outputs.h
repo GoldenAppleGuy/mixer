@@ -200,6 +200,8 @@ static void mxOutputsInstall(const MXImage *im) {
     mxoLoad(NO);
     static int tok;
     notify_register_dispatch(OUTNOTE, &tok, q, ^(int t) { @autoreleasepool { mxoLoad(YES); } });
-    [@"1" writeToFile:@OUTREADY atomically:YES encoding:NSUTF8StringEncoding error:nil];
-    blog(@"OUTPUTS on (live move %@)", mxoUpdate ? @"found" : @"NOT found");
+    NSError *err = nil;
+    BOOL wrote = [[@"1" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:@OUTREADY options:0 error:&err];
+    blog(@"OUTPUTS on (live move %@)%@", mxoUpdate ? @"found" : @"NOT found",
+         wrote && access(OUTREADY, F_OK) == 0 ? @"" : [NSString stringWithFormat:@", ready file NOT written: %@", err.localizedDescription ?: @"gone after writing"]);
 }
