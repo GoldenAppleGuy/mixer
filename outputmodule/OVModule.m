@@ -70,13 +70,16 @@ static NSUserDefaults *defaults(void) {
     dispatch_once(&once, ^{ d = [[NSUserDefaults alloc] initWithSuiteName:SUITE]; });
     return d;
 }
+// the iPhone Speaker's own volume is Mixer's iOS 17+ audio part (audiomxd); before that the speaker is never picked
+static BOOL speakerSupported(void) { return NSProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 17; }
 - (BOOL)speakerPicked {
+    if (!speakerSupported()) return NO;
     if (OVPIN) return OVPIN == 1;
     return [[defaults() stringForKey:@"output"] isEqualToString:@"speaker"];
 }
 // the switchable slider controls the speaker only while it is picked and something plays there;
 // the pinned speaker slider always does (it dims while nothing plays there)
-- (BOOL)onSpeaker { return OVPIN == 1 || (self.speakerPicked && _speakerActive); }
+- (BOOL)onSpeaker { return (OVPIN == 1 && speakerSupported()) || (self.speakerPicked && _speakerActive); }
 - (float)speakerVolume { id v = [defaults() objectForKey:@"speakerVolume"]; return v ? [v floatValue] : 1.0f; }
 
 - (MPVolumeController *)mpv {
@@ -256,7 +259,7 @@ static NSUserDefaults *defaults(void) {
     [_menu addArrangedSubview:head];
     BOOL spk = self.speakerPicked;
     [_menu addArrangedSubview:[self row:self.routeName detail:@"System volume" symbol:self.routeSymbol checked:!(spk && _speakerActive) enabled:YES action:@selector(pickRoute)]];
-    [_menu addArrangedSubview:[self row:@"iPhone Speaker" detail:_speakerActive ? @"Playing" : @"Nothing playing here" symbol:@"iphone.gen3" checked:spk && _speakerActive enabled:_speakerActive action:@selector(pickSpeaker)]];
+    if (speakerSupported()) [_menu addArrangedSubview:[self row:@"iPhone Speaker" detail:_speakerActive ? @"Playing" : @"Nothing playing here" symbol:@"iphone.gen3" checked:spk && _speakerActive enabled:_speakerActive action:@selector(pickSpeaker)]];
 }
 - (void)pick:(NSString *)output {
     [defaults() setObject:output forKey:@"output"];

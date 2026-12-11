@@ -36,14 +36,25 @@ static NSString *mxoExportString(const char *name) {
     return v && *v ? (__bridge NSString *)*v : nil;
 }
 
+// Browser audio (WebKit GPU) and MusicKit apps (MediaPlayer service) play under a shared ID: their rule is under the
+// app they play for (what Mixer shows), the same key per-app volume uses. The shared ID's own rule comes second.
+static BOOL mxoHosted(NSString *d) { return [d isEqualToString:@"com.apple.WebKit.GPU"] || isServiceDisplay(d); }
 static NSArray *mxoDestFor(id s) {
     NSString *d = nil;
     @try { d = [s displayID]; } @catch (NSException *e) {}
     if (![d isKindOfClass:NSString.class]) return nil;
     os_unfair_lock_lock(&mxoLock);
+    NSUInteger n = mxoRules.count;
     NSArray *r = mxoRules[d];
     os_unfair_lock_unlock(&mxoLock);
-    return r;
+    if (!n || !mxoHosted(d)) return r;
+    NSString *e = nil;
+    @try { e = effectiveID(s); } @catch (NSException *x) {}
+    if (![e isKindOfClass:NSString.class] || [e isEqualToString:d]) return r;
+    os_unfair_lock_lock(&mxoLock);
+    NSArray *own = mxoRules[e];
+    os_unfair_lock_unlock(&mxoLock);
+    return own ?: r;
 }
 
 static void mxoSetBehaviour(id self, SEL _cmd, id b) {
@@ -88,10 +99,12 @@ static void mxoLoad(BOOL moveLive) {
     for (id s in sessions) {
         @try {
             NSString *d = [s displayID];
-            if (![d isKindOfClass:NSString.class] || ![changed containsObject:d] || ![[s clientPID] intValue]) continue; // closed apps leave sessions with no pid
+            if (![d isKindOfClass:NSString.class] || ![[s clientPID] intValue]) continue; // closed apps leave sessions with no pid
+            NSString *e = mxoHosted(d) ? effectiveID(s) : d;
+            if (![changed containsObject:d] && !(e && [changed containsObject:e])) continue;
             // cmsUpdateAudioBehavior only acts when the session's behaviour differs from its category's default, so the
             // new destination goes on the session first (moving back to the phone's output it still holds the old rule)
-            NSArray *want = next[d];
+            NSArray *want = (e ? next[e] : nil) ?: next[d];
             id b = [s audioBehaviour];
             if (want && mxoBehaviourKey && [b isKindOfClass:NSDictionary.class]) {
                 NSMutableDictionary *m = [b mutableCopy];
@@ -100,7 +113,7 @@ static void mxoLoad(BOOL moveLive) {
                 [s setAudioDestinationPriority:want];
             }
             mxoUpdate(s);
-            blog(@"OUTPUTS moved %@ -> %@", d, [[s audioDestinationPriority] componentsJoinedByString:@" "] ?: @"?");
+            blog(@"OUTPUTS moved %@ -> %@", e ?: d, [[s audioDestinationPriority] componentsJoinedByString:@" "] ?: @"?");
         } @catch (NSException *e) { blog(@"OUTPUTS move exception %@", e.name); }
     }
 }
@@ -108,12 +121,31 @@ static void mxoLoad(BOOL moveLive) {
 // Called from the ctor with MediaExperience's image (before its function starts are freed).
 #define SPKVOL "com.goldenappleguy.mixer.speaker.volume"   // state: volume 0-1000, plus 1 (0 = never set = full)
 #define SPKACTIVE "com.goldenappleguy.mixer.speaker.active" // state: 1 while the speaker output carries audio
+// The iPhone Speaker output also carries alarms, ringtones and alerts while the phone plays elsewhere: while one of
+// those plays, the speaker's own volume steps aside (full level) so a low setting can't hide an alarm.
+static float mxoSpkUser = 1.0f; // the slider's level as gain (queue q)
+static BOOL mxoAlertOn;
+static BOOL mxoAlertPlaying(void) {
+    id mgr = mixMgr();
+    NSArray *sessions = mgr ? ((id (*)(id, SEL))objc_msgSend)(mgr, @selector(copyMXCoreSessionList)) : nil;
+    for (id s in sessions) {
+        @try {
+            if (![s isPlaying]) continue;
+            NSString *c = [s audioCategory];
+            if (![c isKindOfClass:NSString.class]) continue;
+            if ([c containsString:@"Alarm"] || [c containsString:@"Ringtone"] || [c containsString:@"Alert"] || [c containsString:@"PhoneCall"]) return YES;
+        } @catch (NSException *e) {}
+    }
+    return NO;
+}
+static void mxoApplySpeakerGain(void) { mxBoostSetSpeakerGain(mxoAlertOn ? 1.0f : mxoSpkUser); }
 static void mxoReadVolume(int token) {
     uint64_t v = 0;
     notify_get_state(token, &v);
     v = v ? MIN(v - 1, 1000) : 1000;
     float g = v / 1000.0f;
-    mxBoostSetSpeakerGain(g * g); // slider position to loudness: square curve, like a fader
+    mxoSpkUser = g * g; // slider position to loudness: square curve, like a fader
+    mxoApplySpeakerGain();
 }
 static void mxoSpeakerTick(void) {
     static uint64_t last;
@@ -121,6 +153,12 @@ static void mxoSpeakerTick(void) {
     uint64_t now = mxBoostSpeakerFrames();
     int active = now != last;
     last = now;
+    BOOL alert = active && mxoSpkUser < 0.999f && mxoAlertPlaying(); // only looked at while the speaker plays
+    if (alert != mxoAlertOn) {
+        mxoAlertOn = alert;
+        mxoApplySpeakerGain();
+        blog(@"OUTPUTS speaker volume %@", alert ? @"at full: an alert or alarm is playing" : @"back to its own level");
+    }
     if (active == lastActive) return;
     lastActive = active;
     if (!tok) notify_register_check(SPKACTIVE, &tok);
@@ -136,7 +174,7 @@ static void mxOutputsInstall(const MXImage *im) {
     uint64_t v0 = 0;
     notify_register_check(SPKVOL, &chk);
     notify_get_state(chk, &v0);
-    if (v0) mxoReadVolume(chk);
+    if (v0) dispatch_sync(q, ^{ mxoReadVolume(chk); });
     static dispatch_source_t timer; // static: releasing a resumed source cancels it
     timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
     dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC / 2, NSEC_PER_SEC / 10);

@@ -208,6 +208,7 @@ static bool mxbInstalled;
 // hook goes in but nothing gets limited, and then nothing may go above 100% either
 static _Atomic bool mxbAttached;
 static __attribute__((unused)) bool mxBoostReady(void) { return atomic_load(&mxbAttached); }
+static bool mxbSpeakerOnly; // set before the hook goes in: only VirtualAudioDevice_SpeakerAlert is wrapped
 static uintptr_t mxbTextLo, mxbTextHi;
 static NSMutableArray *mxbRecs;
 static NSObject *mxbLock;
@@ -362,7 +363,7 @@ static int mxbFloatOutput(MXBAudioObjectID dev, AudioStreamBasicDescription *f) 
 static dispatch_queue_t mxbQ(void);
 static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *client, MXBIOProcID *outID) {
     uintptr_t caller = mxbStrip(__builtin_return_address(0));
-    bool fromToolbox = caller >= mxbTextLo && caller < mxbTextHi;
+    bool fromToolbox = !mxbSpeakerOnly && caller >= mxbTextLo && caller < mxbTextHi;
     // the iPhone Speaker output may come through another hook first (MultiProbe's per-app speaker volume): wrap it
     // from any caller, after that hook, so the limiter sees the level the speaker actually gets
     NSString *uid = proc ? mxbDeviceString(dev, 'uid ') : nil;
@@ -387,7 +388,7 @@ static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *cl
     blog(@"BOOST wrap dev=%u kind=media uid=%@ name=%@ format=%@", dev, uid, name ?: @"?", format);
     OSStatus made = ((MXBCreateFn)mxbOrigCreate)(dev, mxbIOProc, rec, outID);
     // the first limited output: have the volumes applied again, now that levels above 100% are allowed
-    if (made == 0 && !atomic_exchange(&mxbAttached, true))
+    if (made == 0 && !mxbSpeakerOnly && !atomic_exchange(&mxbAttached, true))
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), mxbQ(), ^{ notify_post("com.goldenappleguy.mixer.audio.volumes"); });
     return made;
 }
@@ -447,13 +448,19 @@ static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs
 }
 
 // Called from the MixerAudio ctor (iOS 17 path) before mixerStart().
-static void mxBoostInstall(void) {
+// speaker: per-app output is on (iOS 17+), so the iPhone Speaker output gets wrapped for its own volume even when
+// boost itself can't run (boost.off, or AudioToolbox not found): then only that output is wrapped and nothing is limited.
+static void mxBoostInstall(bool speaker) {
     mxbLock = [NSObject new];
     mxbRecs = [NSMutableArray array];
     mxBoostSetState(false, false, true, 80.0f, -1.0f, 5.0f, 50.0f); // defaults until the first mixer cycle publishes the prefs
-    if (access(MIXDIR "boost.off", F_OK) == 0) { blog(@"BOOST hook skipped: boost.off present"); return; }
+    bool off = access(MIXDIR "boost.off", F_OK) == 0;
+    if (off && !speaker) { blog(@"BOOST hook skipped: boost.off present"); return; }
     void *fn = dlsym(RTLD_DEFAULT, "AudioDeviceCreateIOProcID");
-    if (!fn || !mxbFindAudioToolboxText()) { blog(@"BOOST hook not installed: AudioDeviceCreateIOProcID %s, AudioToolbox __TEXT %s", fn ? "found" : "missing", mxbTextHi ? "found" : "missing"); return; }
+    bool text = !off && mxbFindAudioToolboxText();
+    if (!fn || (!text && !speaker)) { blog(@"BOOST hook not installed: AudioDeviceCreateIOProcID %s, AudioToolbox __TEXT %s", fn ? "found" : "missing", mxbTextHi ? "found" : "missing"); return; }
+    mxbSpeakerOnly = !text;
+    if (mxbSpeakerOnly) blog(@"BOOST %s: only the iPhone Speaker output is wrapped (its volume), nothing is limited", off ? "boost.off present" : "AudioToolbox __TEXT missing");
     if (!mxHookBegin(MIXDIR "boost.installing")) { blog(@"BOOST hook skipped: audiomxd died twice installing it this boot"); return; }
     MSHookFunction(fn, (void *)mxbCreateIOProcID, &mxbOrigCreate); // from dlsym: already signed
     mxHookEnd(MIXDIR "boost.installing");

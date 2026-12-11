@@ -638,7 +638,8 @@ static void mixCycle(void) {
                 int pid = sessionRealPID(s);
                 NSMutableDictionary *row = [@{@"displayID": d, @"name": [s clientName] ?: @"",
                                  @"pid": @(pid), @"playing": @([s isPlaying] ? 1 : 0),
-                                 @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : app)} mutableCopy];
+                                 @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : target)} mutableCopy];
+                if (!off && target < app - 0.001f) row[@"capped"] = @YES; // boosted in Mixer, held at 100% here
                 // The app's OWN interruption style (bypassing MixerAudio's restyle): 1/4/8 interrupt others,
                 // anything else (0x10 mix, 0x20 duck) means the app itself asked to play alongside others.
                 // Mixer uses this to keep such sessions (Discord sounds, muted video) out of solo/pin.
@@ -758,6 +759,7 @@ static void mixerStart(void) {
         char build[32] = {0};
         size_t len = sizeof build - 1;
         sysctlbyname("kern.osversion", build, &len, NULL, 0);
+        unlink(OUTREADY); // written again once per-app output is in: none left over from an earlier boot
         MXImage im;
         if (!mxMediaExperience(&im, NULL)) { blog(@"build %s: MediaExperience not readable", build); return; }
         void *fn = mxFindShouldInterrupt(&im);
@@ -774,7 +776,7 @@ static void mixerStart(void) {
         if (c && [c instancesRespondToSelector:@selector(mixesWithEveryone)] && [c instancesRespondToSelector:@selector(hostProcessAttribution)])
             %init(Web, MXCoreSession = c);
         else blog(@"MXCoreSession methods missing");
-        mxBoostInstall();
+        mxBoostInstall(access(MIXDIR "outputs.off", F_OK) != 0);
         mixerStart();
         blog(@"loaded in %s, build %s, hook %@", getprogname(), build, orig_should ? @"installed" : @"FAILED");
     }

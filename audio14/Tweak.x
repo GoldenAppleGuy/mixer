@@ -272,7 +272,8 @@ static void writeSessionList(void) {
             if (!mxBoostReady()) target = fminf(target, 1.0f); // nothing could limit it
             if (target > 1.001f) anyBoost = YES;
             @try { applyVolume(s, key, target, playing, reapply && playing); } @catch (NSException *e) { plog(@"VOL exception %@", e.name); }
-            row[@"volume"] = @(app);
+            row[@"volume"] = @(target); // what plays: capped at 100% while no output is limited
+            if (target < app - 0.001f) row[@"capped"] = @YES;
             [out addObject:row];
         } @catch (NSException *e) {}
     }
@@ -340,7 +341,7 @@ static long mx_setPlaying(void *s, int playing) {
             plog(@"hooked CMSUtility_ShouldInterrupt (mixing %@)", switchOn(@"mix.off") ? @"off: log only" : @"on");
         }
 
-        mxBoostInstall();
+        mxBoostInstall(false);
         if (switchOn(@"list.off")) { plog(@"session list off (list.off)"); return; }
         if (!setPlaying) { plog(@"cmsSetIsPlaying not found: no session list"); return; }
         listq = dispatch_queue_create("mixer.audio.list", DISPATCH_QUEUE_SERIAL);

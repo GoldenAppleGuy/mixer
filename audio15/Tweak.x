@@ -315,7 +315,8 @@ static void writeSessionList(void) {
             if (!mxBoostReady()) target = fminf(target, 1.0f); // nothing could limit it
             if (target > 1.001f) anyBoost = YES;
             @try { applyVolume(s, target, playing, reapply && playing); } @catch (NSException *e) { plog(@"VOL exception %@", e.name); }
-            row[@"volume"] = @(app);
+            row[@"volume"] = @(target); // what plays: capped at 100% while no output is limited
+            if (target < app - 0.001f) row[@"capped"] = @YES;
             [out addObject:row];
         } @catch (NSException *e) {}
     }
@@ -393,7 +394,7 @@ static void trackAndKick(id s, BOOL keep) {
         free((void *)im.starts);
         if (!fn) { plog(@"CMSUtility_ShouldInterrupt not found: not hooking"); return; }
         MSHookFunction(mxSign(fn), (void *)mx_should, (void **)&orig_should);
-        mxBoostInstall();
+        mxBoostInstall(false);
         if (c && access([logDir stringByAppendingPathComponent:@"list.off"].UTF8String, F_OK) != 0) {
             trackedSessions = [NSHashTable weakObjectsHashTable];
             trackLock = [NSObject new];

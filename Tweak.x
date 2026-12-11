@@ -1750,6 +1750,21 @@ static BOOL msMultiOutput(void) {
     // the audiomxd part says per-app output works on this iOS (it writes the file once its hooks are in)
     return access(MSOUTREADY, F_OK) == 0;
 }
+// The iPhone Speaker volume (Output Volume modules) lives in notify state, which a reboot clears: until Control
+// Center loads a module the speaker would play at full level. Sent again here from the modules' saved setting.
+#define MSSPKVOL "com.goldenappleguy.mixer.speaker.volume"
+static void msRestoreSpeakerVolume(void) {
+    static int tok; // kept registered: notifyd keeps a name's state only while someone is
+    if (!tok && notify_register_check(MSSPKVOL, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
+    uint64_t cur = 0;
+    notify_get_state(tok, &cur);
+    id v = [[[NSUserDefaults alloc] initWithSuiteName:@"com.goldenappleguy.mixer.outputvolume"] objectForKey:@"speakerVolume"];
+    if (!cur && [v isKindOfClass:NSNumber.class]) {
+        notify_set_state(tok, (uint64_t)lroundf(fminf(fmaxf([v floatValue], 0), 1) * 1000) + 1);
+        notify_post(MSSPKVOL);
+        mslog(@"OUTPUT speaker volume restored to %.0f%%", [v floatValue] * 100);
+    }
+}
 static NSString *msAppOutput(NSString *app) {
     if (!app) return nil;
     id v = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE][app];
@@ -1815,9 +1830,8 @@ static NSString *msRouteSymbol(void) {
 @property (nonatomic, strong) UIView *glow;
 @property (nonatomic) BOOL plain;
 @property (nonatomic) CGFloat glyphSize;
-// per-app output: the app this button picks an output for (a mixer row), or a block that gives it (Mixer Player)
+// per-app output: the app this button picks an output for (a mixer row or a Mixer Player page)
 @property (nonatomic, copy) NSString *app;
-@property (nonatomic, copy) NSString *(^appProvider)(void);
 @property (nonatomic) BOOL isMixerGlyph; // made with another symbol (Mixer Player's mixer button): not an output glyph
 @end
 @implementation MSOutputButton
@@ -1892,13 +1906,19 @@ static UIButton *msFindButton(UIView *v) {
     }
     return nil;
 }
-- (NSString *)currentApp { return self.appProvider ? self.appProvider() : self.app; }
+- (NSString *)currentApp { return self.app; }
 - (void)setApp:(NSString *)app { _app = [app copy]; [self setupAppMenu]; }
-- (void)setAppProvider:(NSString *(^)(void))p { _appProvider = [p copy]; [self setupAppMenu]; }
 // With the audiomxd part installed, a tap opens a menu: the phone's output, iPhone Speaker (when the phone plays
 // somewhere else), and Other Outputs (iOS's picker, for the whole phone). Without it, a tap opens iOS's picker as before.
 - (void)setupAppMenu {
-    if (!msMultiOutput()) return;
+    if (!self.app || self.isMixerGlyph) return;
+    if (!msMultiOutput()) { // not (or no longer) there: a tap opens iOS's picker
+        self.showsMenuAsPrimaryAction = NO;
+        self.menu = nil;
+        [self refreshGlyph];
+        return;
+    }
+    if (self.menu) { [self refreshGlyph]; return; }
     __weak MSOutputButton *weakSelf = self;
     if (@available(iOS 15.0, *)) { // the menu is built each time it opens (uncached deferred element)
         UIDeferredMenuElement *items = [UIDeferredMenuElement elementWithUncachedProvider:^(void (^done)(NSArray<UIMenuElement *> *)) {
@@ -1940,7 +1960,8 @@ static UIButton *msFindButton(UIView *v) {
 - (void)refreshGlyph {
     if (self.isMixerGlyph) return;
     NSString *app = [self currentApp];
-    BOOL speaker = app && [msAppOutput(app) isEqualToString:@"speaker"] && !msRouteIsBuiltIn();
+    // a rule left in outputs.plist does nothing while the audiomxd part has per-app output off
+    BOOL speaker = app && msMultiOutput() && [msAppOutput(app) isEqualToString:@"speaker"] && !msRouteIsBuiltIn();
     NSString *sym = speaker ? @"iphone.gen3" : msRouteSymbol();
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:self.glyphSize ?: 18 weight:UIImageSymbolWeightSemibold];
     UIImage *img = [UIImage systemImageNamed:sym withConfiguration:cfg] ?: [UIImage systemImageNamed:@"airplayaudio" withConfiguration:cfg];
@@ -1949,7 +1970,11 @@ static UIButton *msFindButton(UIView *v) {
 - (void)routeChanged { dispatch_async(dispatch_get_main_queue(), ^{ [self refreshGlyph]; }); }
 - (void)didMoveToWindow {
     [super didMoveToWindow];
-    if (self.window) [self refreshGlyph]; // the route may have changed while it was off screen
+    if (!self.window) return;
+    // the route may have changed while it was off screen, and audiomxd may have restarted (outputs.ready comes back
+    // once its hooks are in): the menu is set up or taken away here too
+    if (self.app) [self setupAppMenu];
+    else [self refreshGlyph];
 }
 - (void)dealloc { [NSNotificationCenter.defaultCenter removeObserver:self]; }
 - (void)tapped {
@@ -2193,6 +2218,8 @@ static void msOpenApp(NSString *b) {
             if ([vkey isEqualToString:@"com.apple.SafariViewService"]) vkey = nil;
             if (vkey.length) m[@"volKey"] = vkey;
             m[@"volume"] = (vkey.length ? vols[vkey] : nil) ?: vols[d] ?: vols[rawD] ?: s[@"volume"] ?: @1.0;
+            // set above 100% but the audio part can't boost (no output limited): show what plays
+            if ([s[@"capped"] boolValue] && [m[@"volume"] floatValue] > 1.0f) m[@"volume"] = @1.0;
             // the Web row stands for every browser merged into it, and MixerAudio may not know a
             // session's browser (then it reads the shared WebKit key): the slider writes all of these keys.
             if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
@@ -2794,7 +2821,7 @@ static void msOpenApp(NSString *b) {
         MSOutputButton *route = [MSOutputButton buttonWithSize:32 plain:YES]; // same look as Mixer Player's
         route.frame = CGRectMake(rv.bounds.size.width - 46, 4, 32, 32);
         route.accessibilityIdentifier = [@"route-" stringByAppendingString:d];
-        route.app = d;
+        route.app = [row[@"volKey"] isKindOfClass:NSString.class] ? row[@"volKey"] : d; // a browser's row: the browser
         [content addSubview:route];
         [self.rowsContent addSubview:rv];
         [wave setRunning:[row[@"playing"] boolValue]];
@@ -3985,7 +4012,10 @@ static void resolveMediaRemote(void) {
             } @catch (NSException *e) { mslog(@"SIMCHK exception %@ %@", e.name, e.reason); }
         });
 #endif
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ msWriteBoostPlist(); });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            msWriteBoostPlist();
+            msRestoreSpeakerVolume();
+        });
         int prefsToken;
         notify_register_dispatch("com.goldenappleguy.mixer/changed", &prefsToken, dispatch_get_main_queue(), ^(int t) {
             msReloadPrefs();
