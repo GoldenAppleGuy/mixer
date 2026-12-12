@@ -613,6 +613,7 @@ static void mixApplySession(id s, float target) {
 }
 
 static void mxoKick(void); // Outputs.h: a session started or stopped, look at the speaker output soon
+static void mxoSetSpeakerBoost(float b); // Outputs.h
 static void mixCycle(void) {
     @autoreleasepool {
         if (!mixerAPI) return;
@@ -719,6 +720,7 @@ static void mixCycle(void) {
         mxBoostSetState(anyBoost && bs.limit, access(BOOSTDEBUG, F_OK) == 0, bs.limit, bs.releaseMs, bs.ceilingDB, bs.holdMs, bs.loudness);
         // any session started or stopped, alarms and ringtones too (they aren't in the published list): look at the
         // speaker output, so an alarm gets full level while the speaker is already playing
+        mxoSetSpeakerBoost(bs.speakerBoost);
         mxoKick();
         mixerWasOff = off;
         lastVolumes = vols;

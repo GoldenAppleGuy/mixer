@@ -4,5 +4,16 @@
 for d in /var/mobile/Library/Caches/com.apple.audiomxd /var/mobile/Library/Caches/com.apple.mediaserverd /var/mobile/Library/Caches/com.goldenappleguy.mixer /var/mobile/Library/Caches/com.goldenappleguy.mixer/cmd; do
     mkdir -p "$d" && chown mobile:mobile "$d"
 done
+# The Output Volume modules need per-app output, which works on iOS 17 and later (Darwin 23).
+# Before that, take them out so they can't be added to Control Center.
+if [ "$(uname -r | cut -d. -f1)" -lt 23 ]; then
+    for root in "" /var/jb; do
+        for m in OutputVolumeModule SpeakerVolumeModule RouteVolumeModule; do
+            rm -rf "$root/Library/ControlCenter/Bundles/$m.bundle"
+        done
+    done
+fi
 killall audiomxd 2>/dev/null || killall mediaserverd 2>/dev/null
+# mediaremoted loads the headphone part (Play and Pause All); launchd starts it again at once
+killall mediaremoted 2>/dev/null
 exit 0

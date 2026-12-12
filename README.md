@@ -29,11 +29,14 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 - **Volume per app**: a slider for every app playing, each with its own output button.
 - **Always Show**: keeps an app's row while the app is open, so its volume can be set before it plays.
 - **Time Remaining**: shows the time left instead of the length.
-- **Mixer Volumes**: a small Control Center button that opens the mixer on its own.
+- **Mixer Volumes**: a Control Center module for the mixer alone. As a button it opens the mixer; at Medium or Large (Settings > Volume Mixer) it shows the mixer rows right in Control Center, one app per page at Medium.
 
 ### Outputs (iOS 17 and later)
 
 - **Per-app output**: an app's output button picks where it plays. An app set to iPhone Speaker plays there while the others play on AirPods, headphones or a car. Each button shows the device its app plays on.
+- **Inside apps**: an app's own output button (Music's, for example) opens the same choice for that app, with Other Outputs for iOS's picker. While the app plays on the speaker, its button shows the iPhone and its volume slider sets the speaker's volume.
+- **Headphones removed**: apps on the iPhone speaker keep playing, with no pause or gap.
+- **Speaker Boost**: raises the iPhone speaker to 150% or 200% while apps play there, through the Volume Boost limiter. Settings > Volume Boost.
 - **Output Volume modules** for Control Center:
   - **iPhone Speaker Volume** sets the level of apps sent to the iPhone speaker. Alarms and ringtones keep their own level.
   - **Main Output Volume** sets the phone's own output, like the stock volume slider.
@@ -61,6 +64,8 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 ### Other
 
 - **Hidden Apps**: no player page or mixer row. Their audio still plays.
+- **Play and Pause All** (off by default): a play or pause press on AirPods or other headphones, RemoteCompanion's play and pause, and `mixerctl play`/`pause` with no app named act on every app playing, not only the Now Playing one. A pause remembers what it paused, and the next play resumes those apps.
+- **YTHideProgress**: when [YTHideProgress](https://github.com/GoldenAppleGuy/ythideprogress) hides YouTube's progress bar in Now Playing, Mixer Player and Mixer Volumes hide it too.
 - **Settings** in the Settings app, with a shortcut to Control Center settings for adding the modules.
 - **Audio restart**: when the audio service started without Mixer (after safe mode, for example), Mixer restarts it after the next respring while nothing plays. Otherwise the mixer shows a note; a tap restarts it.
 
@@ -160,7 +165,7 @@ Stored in the `com.goldenappleguy.mixer` domain.
 - [AudioMix](https://kingpuffdaddi.github.io/depictions/?p=com.kingpuffdaddi.audiomix) by KingPuffdaddi, which plays audio from several apps at once, and [VolumeMixer](https://github.com/brendonjkding/VolumeMixer) by brendonjkding, which gives each app its own volume. Mixer is inspired by both.
 - [CCSupport](https://github.com/opa334/CCSupport) and [AltList](https://github.com/opa334/AltList) by opa334.
 - [PreferenceLoader](https://github.com/DHowett/preferenceloader).
-- [RemoteCompanion](https://github.com/saihgupr/remotecompanion) by saihgupr, which runs the add-on.
+- [RemoteCompanion](https://github.com/saihgupr/remotecompanion) by saihgupr, which runs the add-on. saihgupr also wrote the first version of Play and Pause All.
 - [Theos](https://theos.dev) and [roothide's Theos](https://github.com/roothide/theos).
 
 ## License

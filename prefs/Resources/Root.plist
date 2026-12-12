@@ -205,7 +205,7 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Always Show keeps an app's mixer row while it is open, so its volume can be set before it plays. Time Remaining shows the time left instead of the length.</string>
+			<string>Always Show keeps an app's mixer row while it is open, so its volume can be set before it plays. Time Remaining shows the time left instead of the length. Mixer Volumes sets the size of that Control Center module: Medium and Large show the mixer there without a tap.</string>
 			<key>label</key>
 			<string>Volume Mixer</string>
 		</dict>
@@ -253,10 +253,38 @@
 			<string>Time Remaining</string>
 		</dict>
 		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>default</key>
+			<integer>0</integer>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>MixerVolumesSize</string>
+			<key>label</key>
+			<string>Mixer Volumes</string>
+			<key>validTitles</key>
+			<array>
+				<string>Button</string>
+				<string>Medium</string>
+				<string>Large</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>0</integer>
+				<integer>2</integer>
+				<integer>4</integer>
+			</array>
+		</dict>
+		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>Lets each app's volume go above 100%, up to the maximum. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting and works only while an app is above 100%. Ceiling (default -1 dB) is the highest level it lets through: higher is louder, lower leaves more room for Bluetooth headphones. Release (80 ms) is how fast it recovers after a peak: shorter is louder but can pump. Hold (5 ms) is how long it waits before recovering: longer sounds steadier. Loudness (50%) rounds off peaks before the limiter: higher is louder and fuller, lower is cleaner. Press and hold a value to type it. With the limiter off, boosted sound can distort.</string>
+			<string>Lets each app's volume go above 100%, up to the maximum. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting and works only while an app is above 100%. Ceiling (default -1 dB) is the highest level it lets through: higher is louder, lower leaves more room for Bluetooth headphones. Release (80 ms) is how fast it recovers after a peak: shorter is louder but can pump. Hold (5 ms) is how long it waits before recovering: longer sounds steadier. Loudness (50%) rounds off peaks before the limiter: higher is louder and fuller, lower is cleaner. Speaker Boost raises the iPhone Speaker output when apps play there while another output is in use. It works without Volume Boost and uses the same limiter. Press and hold a value to type it. With the limiter off, boosted sound can distort.</string>
 			<key>label</key>
 			<string>Volume Boost</string>
 			<key>boost</key>
@@ -302,6 +330,36 @@
 			</array>
 			<key>validValues</key>
 			<array>
+				<integer>150</integer>
+				<integer>200</integer>
+			</array>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSLinkListCell</string>
+			<key>default</key>
+			<integer>100</integer>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>detail</key>
+			<string>PSListItemsController</string>
+			<key>key</key>
+			<string>SpeakerBoost</string>
+			<key>label</key>
+			<string>Speaker Boost</string>
+			<key>minOS</key>
+			<string>17</string>
+			<key>validTitles</key>
+			<array>
+				<string>Off</string>
+				<string>150%</string>
+				<string>200%</string>
+			</array>
+			<key>validValues</key>
+			<array>
+				<integer>100</integer>
 				<integer>150</integer>
 				<integer>200</integer>
 			</array>

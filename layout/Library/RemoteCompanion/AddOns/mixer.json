@@ -152,6 +152,8 @@
       "domain": "com.goldenappleguy.mixer", "key": "SoloButton", "notify": "com.goldenappleguy.mixer/changed" },
     { "id": "solo_cooldown", "title": "Solo Cooldown", "type": "number", "min": 0, "max": 60, "step": 1, "unit": "s", "default": 5,
       "domain": "com.goldenappleguy.mixer", "key": "SoloCooldown", "notify": "com.goldenappleguy.mixer/changed" },
+    { "id": "play_pause_all", "title": "Play and Pause All", "type": "switch", "default": false,
+      "domain": "com.goldenappleguy.mixer", "key": "PlayPauseAll", "notify": "com.goldenappleguy.mixer/changed" },
     { "id": "web", "title": "Web Audio", "type": "choice", "default": 0,
       "choices": [ { "value": 0, "label": "Same as App" }, { "value": 1, "label": "Chosen" }, { "value": 2, "label": "Never Mix" } ],
       "domain": "com.goldenappleguy.mixer", "key": "MixWebAudio", "notify": "com.goldenappleguy.mixer/changed" },

@@ -36,6 +36,15 @@
 @interface CCUIContinuousSliderView : CCUIBaseSliderView
 - (void)setContinuousSliderCornerRadius:(CGFloat)r;
 @end
+// iOS 14-16 sliders have neither isEditingValue nor setValue:animated: (iOS 17 added both): calling them there
+// throws and takes SpringBoard down with it
+static BOOL OVSliderEditing(CCUIBaseSliderView *s) {
+    return [s respondsToSelector:@selector(isEditingValue)] ? [s isEditingValue] : s.isTracking;
+}
+static void OVSliderSet(CCUIBaseSliderView *s, float v, BOOL animated) {
+    if ([s respondsToSelector:@selector(setValue:animated:)]) [s setValue:v animated:animated];
+    else s.value = v;
+}
 @interface AVSystemController : NSObject
 + (instancetype)sharedAVSystemController;
 - (BOOL)getActiveCategoryVolume:(float *)v andName:(NSString **)name;
@@ -236,12 +245,12 @@ static UIImage *OVCenteredGlyph(UIImage *img) {
         _glyphSymbol = sym;
         [_slider setGlyphImage:OVCenteredGlyph(img)];
     }
-    if (!_slider.isEditingValue) [_slider setValue:spk ? self.speakerVolume : self.systemVolume animated:animated];
+    if (!OVSliderEditing(_slider)) OVSliderSet(_slider, spk ? self.speakerVolume : self.systemVolume, animated);
 
     if (_expanded) [self buildMenu];
 }
 - (void)systemVolumeChanged {
-    dispatch_async(dispatch_get_main_queue(), ^{ if (!self.onSpeaker && !self->_slider.isEditingValue) [self->_slider setValue:self.systemVolume animated:YES]; });
+    dispatch_async(dispatch_get_main_queue(), ^{ if (!self.onSpeaker && !OVSliderEditing(self->_slider)) OVSliderSet(self->_slider, self.systemVolume, YES); });
 }
 - (void)observeValueForKeyPath:(NSString *)k ofObject:(id)o change:(NSDictionary *)c context:(void *)ctx { [self systemVolumeChanged]; }
 // MPVolumeControllerDelegate (names differ between versions: answer all of them)

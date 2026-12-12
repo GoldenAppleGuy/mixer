@@ -52,6 +52,13 @@ int main(int argc, char **argv) {
     MXImage im;
     if (!mxImageInit(&im, mem, slide)) { puts("image: no function starts"); return 1; }
     printf("function starts: %u\n", im.nstarts);
+    if (argc > 3 && !strcmp(argv[2], "--name")) { // any other binary (AudioToolbox...): look up the given strings
+        for (int i = 3; i < argc; i++) {
+            void *p = mxFindByName(&im, argv[i]);
+            printf("%-60.60s 0x%llx\n", argv[i], p ? (unsigned long long)((uintptr_t)p - slide) : 0ULL);
+        }
+        return 0;
+    }
     const char *byName[] = {"CMSUtility_ShouldInterrupt", "cmsSetIsPlaying", "cmsUpdateAudioBehavior"};
     for (int i = 0; i < 3; i++) {
         void *p = mxFindByName(&im, byName[i]);

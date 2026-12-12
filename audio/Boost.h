@@ -143,6 +143,7 @@ static __attribute__((unused)) bool mxBoostProcess(MXBoostState *st, AudioBuffer
 #include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#include <mach/mach_time.h>
 #include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include <dispatch/dispatch.h>
@@ -169,9 +170,10 @@ typedef struct MXBRecord {
 static _Atomic uint32_t mxbActive;
 static _Atomic uint32_t mxbSpkGain = 0x3f800000; // the speaker output's own volume (float bits, 1.0)
 static _Atomic uint64_t mxbSpkFrames;             // frames the speaker output has played (is it in use?)
+static _Atomic uint64_t mxbSpkLastIO;             // host time the speaker output last ran (Outputs.h: route changes)
 static __attribute__((unused)) void mxBoostSetSpeakerGain(float g) {
     if (!(g >= 0)) g = 0;
-    if (g > 1) g = 1;
+    if (g > 2) g = 2; // above 1: Speaker Boost (the limiter runs on that output then)
     uint32_t b;
     memcpy(&b, &g, 4);
     atomic_store(&mxbSpkGain, b);
@@ -186,6 +188,7 @@ static void mxbSpeakerGain(MXBRecord *rec, AudioBufferList *out) {
     uint32_t frames;
     if (!mxBoostLayout(out, &frames) || !frames) return;
     atomic_fetch_add_explicit(&mxbSpkFrames, frames, memory_order_relaxed);
+    atomic_store_explicit(&mxbSpkLastIO, mach_absolute_time(), memory_order_relaxed);
     uint32_t bits = atomic_load_explicit(&mxbSpkGain, memory_order_relaxed);
     float t;
     memcpy(&t, &bits, 4);
@@ -265,7 +268,9 @@ static OSStatus mxbIOProc(MXBAudioObjectID dev, const AudioTimeStamp *now, const
     MXBRecord *rec = client;
     OSStatus r = rec->origProc(dev, now, in, inTime, out, outTime, rec->origClientData);
     if (rec->speaker && out) mxbSpeakerGain(rec, out); // before the limiter: it sees the real level
-    if (!atomic_load_explicit(&mxbActive, memory_order_relaxed)) {
+    // the speaker output above 100% (Speaker Boost) is limited even when no app is boosted
+    bool spkBoost = rec->speaker && mxbLoadF(&mxbSpkGain) > 1.0f;
+    if (!spkBoost && !atomic_load_explicit(&mxbActive, memory_order_relaxed)) {
         rec->state.primed = 0;
         if (out && atomic_load_explicit(&mxbDebug, memory_order_relaxed) && mxBoostSamplesOK(out)) {
             float p = mxbPeak(out);
@@ -501,17 +506,18 @@ static void mxBoostInstall(bool speaker) {
     blog(@"BOOST AudioDeviceCreateIOProcID wrap %@ (AudioToolbox __TEXT 0x%lx-0x%lx)", mxbInstalled ? @"installed" : @"FAILED", (unsigned long)mxbTextLo, (unsigned long)mxbTextHi);
 }
 
-typedef struct { BOOL limit; float releaseMs; float ceilingDB; float holdMs; float loudness; } MXBoostSettings;
+typedef struct { BOOL limit; float releaseMs; float ceilingDB; float holdMs; float loudness; float speakerBoost; } MXBoostSettings;
 // boost.plist, written by SpringBoard next to volumes.plist
 static MXBoostSettings mxBoostSettings(NSString *path) {
     NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:path];
-    NSNumber *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"], *h = b[@"holdMs"], *ld = b[@"loudness"];
+    NSNumber *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"], *h = b[@"holdMs"], *ld = b[@"loudness"], *sb = b[@"speakerBoost"];
     MXBoostSettings s;
     s.limit = [l isKindOfClass:NSNumber.class] ? l.boolValue : YES;
     s.releaseMs = fminf(fmaxf([r isKindOfClass:NSNumber.class] ? r.floatValue : 80.0f, 10.0f), 1000.0f);
     s.ceilingDB = fminf(fmaxf([c isKindOfClass:NSNumber.class] ? c.floatValue : -1.0f, -12.0f), 0.0f);
     s.holdMs = fminf(fmaxf([h isKindOfClass:NSNumber.class] ? h.floatValue : 5.0f, 0.0f), 50.0f);
     s.loudness = fminf(fmaxf([ld isKindOfClass:NSNumber.class] ? ld.floatValue : 50.0f, 0.0f), 100.0f);
+    s.speakerBoost = fminf(fmaxf([sb isKindOfClass:NSNumber.class] ? sb.floatValue : 1.0f, 1.0f), 2.0f);
     return s;
 }
 #endif // !MX_BOOST_TEST
