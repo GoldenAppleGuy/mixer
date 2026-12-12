@@ -124,6 +124,7 @@ static void mxoLoad(BOOL moveLive) {
 // The iPhone Speaker output also carries alarms and ringtones while the phone plays elsewhere: while one of those
 // plays, the speaker's own volume steps aside (full level) so a low setting can't hide an alarm.
 static float mxoSpkUser = 1.0f; // the slider's level as gain (queue q)
+static float mxoSpkBoost = 1.0f; // Speaker Boost: 1, 1.5 or 2 (queue q)
 static BOOL mxoAlertOn;
 static BOOL mxoAlertPlaying(void) {
     id mgr = mixMgr();
@@ -140,7 +141,7 @@ static BOOL mxoAlertPlaying(void) {
     }
     return NO;
 }
-static void mxoApplySpeakerGain(void) { mxBoostSetSpeakerGain(mxoAlertOn ? 1.0f : mxoSpkUser); }
+static void mxoApplySpeakerGain(void) { mxBoostSetSpeakerGain(mxoAlertOn ? 1.0f : mxoSpkUser * mxoSpkBoost); }
 static void mxoReadVolume(int token) {
     uint64_t v = 0;
     notify_get_state(token, &v);
@@ -169,7 +170,8 @@ static void mxoSpeakerTick(void) {
     int running = mxoSpeakerRunning();
     int active = running >= 0 ? running : now != last;
     last = now;
-    BOOL alert = active && mxoSpkUser < 0.999f && mxoAlertPlaying(); // only looked at while the speaker plays
+    float own = mxoSpkUser * mxoSpkBoost;
+    BOOL alert = active && (own < 0.999f || own > 1.001f) && mxoAlertPlaying(); // alarms play at their normal level; only looked at while the speaker plays
     if (alert != mxoAlertOn) {
         mxoAlertOn = alert;
         mxoApplySpeakerGain();
@@ -180,6 +182,16 @@ static void mxoSpeakerTick(void) {
     if (!tok) notify_register_check(SPKACTIVE, &tok);
     notify_set_state(tok, active);
     notify_post(SPKACTIVE);
+}
+// Speaker Boost from boost.plist (mixCycle)
+static void mxoSetSpeakerBoost(float b) {
+    if (!mxoQ) return;
+    dispatch_async(mxoQ, ^{
+        if (fabsf(b - mxoSpkBoost) < 0.001f) return;
+        mxoSpkBoost = b;
+        mxoApplySpeakerGain();
+        blog(@"OUTPUTS speaker boost %.0f%%", b * 100);
+    });
 }
 static void mxoKick(void) {
     if (!mxoQ) return;
@@ -199,6 +211,45 @@ static void mxoWatchSpeaker(uint32_t dev) {
         blog(@"OUTPUTS speaker dev=%u start/stop listener %@ (running %d)", dev, r == 0 ? @"on" : [NSString stringWithFormat:@"FAILED %d", (int)r], mxoSpeakerRunning());
         mxoSpeakerTick();
     });
+}
+// Taking headphones out: iOS's mixer (AQMixEngine_VAD::RouteChanged, in AudioToolbox) keeps every output silent
+// for a second or two, so nothing blares from the speaker before apps pause. Apps Mixer plays on the iPhone
+// Speaker never left it, and that second of silence is a gap in them, so while the speaker output is running the
+// silence is skipped. The "silent until" time is found by what it is, not by its place alone: a field that this call
+// changed to a time under 3 s ahead (the 17.0 layout: +0x50). Anything else is left as it was.
+static void (*mxoOrigRouteChanged)(void *engine, void *info, bool b);
+static void mxoRouteChanged(void *engine, void *info, bool b) {
+    volatile uint64_t *until = (volatile uint64_t *)((uint8_t *)engine + 0x50);
+    uint64_t before = *until;
+    mxoOrigRouteChanged(engine, info, b);
+    uint64_t after = *until, now = mach_absolute_time();
+    if (after == before || after <= now) return;
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    double ahead = (double)(after - now) * tb.numer / tb.denom / 1e9;
+    double since = (double)(now - atomic_load(&mxbSpkLastIO)) * tb.numer / tb.denom / 1e9;
+    if (ahead > 3.0) return;
+    if (since > 0.5) { blog(@"OUTPUTS route change: %.2f s of silence (the speaker output isn't playing)", ahead); return; }
+    *until = 0;
+    blog(@"OUTPUTS route change: %.2f s of silence skipped (the speaker output is playing)", ahead);
+}
+static void mxoRouteSilenceInstall(void) {
+    void *h = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_NOW);
+    void *sym = h ? dlsym(h, "AudioQueueNewOutput") : NULL;
+    Dl_info info;
+    MXImage at;
+    bool ok = false;
+    if (sym && dladdr(sym, &info) && info.dli_fbase)
+        for (uint32_t i = 0; i < _dyld_image_count(); i++)
+            if (_dyld_get_image_header(i) == info.dli_fbase) { ok = mxImageInit(&at, info.dli_fbase, _dyld_get_image_vmaddr_slide(i)); break; }
+    if (!ok) { blog(@"OUTPUTS route silence: AudioToolbox not readable"); return; }
+    void *fn = mxFindByName(&at, "%25s:%-5d AQMixEngine_VAD(%p)::RouteChanged, reason %d, category %d, %.3f seconds of silence, %s%s");
+    free((void *)at.starts);
+    if (!fn) { blog(@"OUTPUTS route silence: RouteChanged not found"); return; }
+    if (!mxHookBegin(MIXDIR "routesilence.installing")) { blog(@"OUTPUTS route silence: skipped (audiomxd died twice installing it this boot)"); return; }
+    MSHookFunction(mxSign(fn), (void *)mxoRouteChanged, (void **)&mxoOrigRouteChanged);
+    mxHookEnd(MIXDIR "routesilence.installing");
+    blog(@"OUTPUTS route silence hook %@", mxoOrigRouteChanged ? @"installed" : @"FAILED");
 }
 static void mxOutputsInstall(const MXImage *im) {
     static dispatch_queue_t q;
@@ -230,6 +281,7 @@ static void mxOutputsInstall(const MXImage *im) {
     MSHookMessageEx(c, @selector(setAudioDestinationPriority:), (IMP)mxoSetPriority, (IMP *)&mxoOrigSetPriority);
     mxHookEnd(MIXDIR "outputs.installing");
     if (!mxoOrigSetBehaviour || !mxoOrigSetPriority) { blog(@"OUTPUTS hooks FAILED"); return; }
+    mxoRouteSilenceInstall();
     mxoLoad(NO);
     static int tok;
     notify_register_dispatch(OUTNOTE, &tok, q, ^(int t) { @autoreleasepool { mxoLoad(YES); } });

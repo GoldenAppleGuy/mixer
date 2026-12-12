@@ -1,3 +1,4 @@
+#import <os/lock.h>
 #import <Foundation/Foundation.h>
 #import "MXLog.h"
 #import <UIKit/UIKit.h>
@@ -89,6 +90,14 @@ static NSArray<NSDictionary *> *appList;
 static BOOL msStarted; // set once %ctor got through its checks (guards refreshAppList)
 static BOOL ccVisible;
 static NSMutableDictionary *pressedState; // bundle -> @[@(1 playing|2 paused), @(time)] from the last press
+static NSMutableArray<NSString *> *msGroupPaused; // the apps the last universal pause paused, resumed together
+static NSString *msSingleAnchor; // after a single-app tap, the one app universal play/pause acts on
+static BOOL msInFanOut; // main queue: the fan-out's own sends must not break the group they belong to
+static void msGroupBreak(NSString *b) {
+    if (msInFanOut) return;
+    msGroupPaused = nil;
+    if (b.length) msSingleAnchor = [b copy];
+}
 static NSDictionary *sessionPlaying;
 static NSString *ccHead; // page 0 app for this Control Center opening (captured once, cleared on close)
 static NSString *baseNowPlaying;
@@ -98,10 +107,15 @@ static NSDictionary *webkitParentByPID;
 static NSMutableDictionary *stoppedStreams; // bundle -> stop time; playback state trails the press by seconds
 @class MSMixerView;
 static __weak MSMixerView *activeMixerView;
+static NSHashTable *shownMixerViews; // every mixer showing now (Mixer Volumes in Control Center plus an expanded one)
 
 
 static NSDictionary *msPrefsCache;
 
+// Play and Pause All (off by default): play/pause with no app named acts on every player, and
+// RemoteCompanion's bare play/pause commands do the same (msPlaybackAll). Read from any thread by the hooks.
+static volatile BOOL msPlayAllOn;
+static void msInstallPlayAllHooks(void);
 static void msReloadPrefs(void) {
     CFPreferencesAppSynchronize(CFSTR("com.goldenappleguy.mixer"));
     CFDictionaryRef values = CFPreferencesCopyMultiple(NULL, CFSTR("com.goldenappleguy.mixer"), kCFPreferencesCurrentUser, kCFPreferencesAnyHost);
@@ -120,6 +134,7 @@ static void msReloadPrefs(void) {
         prefs = values ? CFBridgingRelease(values) : @{};
     }
     msPrefsCache = prefs;
+    msPlayAllOn = [prefs[@"PlayPauseAll"] boolValue];
 }
 
 static id msPref(NSString *key) {
@@ -1576,7 +1591,21 @@ static void refreshAppList(void) {
 // advanced only while the app plays (a paused app's snapshot rate is stale, so time is counted here, per
 // call, instead of from the snapshot's rate). nil when MediaRemote never reported this app's position.
 static NSMutableDictionary *msProgTrack; // bundle -> {snap: at, elapsed, t}
+// YTHideProgress (GoldenAppleGuy's YouTube tweak) publishes its system player settings as notify state:
+// bit 1 published, 2 "Hide in Now Playing" on, 4 its system player hooks loaded, 16 the channel filter leaves the
+// playing video out. When it hides YouTube's bar in Now Playing, Mixer's player and mixer hide it too. Not
+// installed = state 0 = nothing hidden.
+#define MSYTHPSTATE "com.goldenappleguy.ythideprogress.state"
+static BOOL msHideYouTubeProgress(NSString *b) {
+    if (![b isEqualToString:@"com.google.ios.youtube"]) return NO;
+    static int tok = -1;
+    if (tok == -1 && notify_register_check(MSYTHPSTATE, &tok) != NOTIFY_STATUS_OK) { tok = -1; return NO; }
+    uint64_t st = 0;
+    notify_get_state(tok, &st);
+    return (st & 1) && (st & 2) && (st & 4) && !(st & 16);
+}
 static NSDictionary *msProgressFor(NSString *b, BOOL playing) {
+    if (msHideYouTubeProgress(b)) return nil;
     NSDictionary *pr = b ? npProgByBundle[b] : nil;
     if (!pr) return nil;
     if (!msProgTrack) msProgTrack = [NSMutableDictionary dictionary];
@@ -1751,7 +1780,8 @@ static void msWriteBoostPlist(void) {
            @"ceilingDB": @(msLimiterValue(@"LimiterCeilingDB", -1, -12, 0)),
            @"releaseMs": @(msLimiterValue(@"LimiterReleaseMs", 80, 10, 1000)),
            @"holdMs": @(msLimiterValue(@"LimiterHoldMs", 5, 0, 50)),
-           @"loudness": @(msLimiterValue(@"Loudness", 50, 0, 100))} writeToFile:@(BOOSTP) atomically:YES];
+           @"loudness": @(msLimiterValue(@"Loudness", 50, 0, 100)),
+           @"speakerBoost": @(msLimiterValue(@"SpeakerBoost", 100, 100, 200) / 100.0)} writeToFile:@(BOOSTP) atomically:YES];
         notify_post(AVOLNOTE);
     } @catch (NSException *e) { mslog(@"boost write exception %@", e.name); }
 }
@@ -1852,7 +1882,23 @@ static BOOL msMultiOutput(void) {
 // The iPhone Speaker volume (Output Volume modules) lives in notify state, which a reboot clears: until Control
 // Center loads a module the speaker would play at full level. Sent again here from the modules' saved setting.
 #define MSSPKVOL "com.goldenappleguy.mixer.speaker.volume"
+// An app's own volume slider can set the speaker volume too (app/Tweak.x): saved like the modules do.
+static void msWatchSpeakerVolume(void) {
+    static int tok;
+    if (tok) return;
+    notify_register_dispatch(MSSPKVOL, &tok, dispatch_get_main_queue(), ^(int t) {
+        uint64_t cur = 0;
+        notify_get_state(t, &cur);
+        if (!cur) return;
+        NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@"com.goldenappleguy.mixer.outputvolume"];
+        float v = fminf((cur - 1) / 1000.0f, 1);
+        id old = [d objectForKey:@"speakerVolume"];
+        if ([old isKindOfClass:NSNumber.class] && fabsf([old floatValue] - v) < 0.0005f) return;
+        [d setFloat:v forKey:@"speakerVolume"];
+    });
+}
 static void msRestoreSpeakerVolume(void) {
+    msWatchSpeakerVolume();
     static int tok; // kept registered: notifyd keeps a name's state only while someone is
     if (!tok && notify_register_check(MSSPKVOL, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
     uint64_t cur = 0;
@@ -1971,11 +2017,43 @@ static NSString *msAppOutput(NSString *app) {
     id v = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE][app];
     return [v isKindOfClass:NSString.class] ? v : nil;
 }
+// Each app's in-app part reads com.goldenappleguy.mixer.speaker.<app> (1 = on the iPhone Speaker): it then ignores
+// "headphones removed", asks iOS not to interrupt it when the headphones go, and its volume sliders set the
+// Speaker's volume (app/Tweak.x). Main thread.
+#define MSOUTREADYNOTE "com.goldenappleguy.mixer.outputs.ready" // state 1: per-app output works (apps show Mixer's menu)
+static void msPublishSpeakerApps(void) {
+    static int readyTok = -1;
+    if (readyTok == -1 && notify_register_check(MSOUTREADYNOTE, &readyTok) != NOTIFY_STATUS_OK) readyTok = -1;
+    if (readyTok != -1) notify_set_state(readyTok, msMultiOutput() ? 1 : 0);
+    static NSMutableDictionary<NSString *, NSNumber *> *tokens;
+    static NSMutableDictionary<NSString *, NSNumber *> *published;
+    if (!published) published = [NSMutableDictionary dictionary];
+    if (!tokens) tokens = [NSMutableDictionary dictionary];
+    NSDictionary *rules = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE];
+    NSMutableSet *apps = [NSMutableSet setWithArray:tokens.allKeys];
+    [apps addObjectsFromArray:rules.allKeys];
+    for (NSString *app in apps) {
+        if (![app isKindOfClass:NSString.class]) continue;
+        NSNumber *t = tokens[app];
+        int tok;
+        if (t) tok = t.intValue;
+        else if (notify_register_check([@"com.goldenappleguy.mixer.speaker." stringByAppendingString:app].UTF8String, &tok) == NOTIFY_STATUS_OK) tokens[app] = @(tok);
+        else continue;
+        uint64_t on = [rules[app] isEqual:@"speaker"] ? 1 : 0;
+        notify_set_state(tok, on); // registered tokens keep the state alive
+        // a running app re-applies its session preference when this changes (see app/Tweak.x)
+        if (!published[app] || published[app].unsignedLongLongValue != on) {
+            published[app] = @(on);
+            notify_post([@"com.goldenappleguy.mixer.speaker." stringByAppendingString:app].UTF8String);
+        }
+    }
+}
 static void msSetAppOutput(NSString *app, NSString *output) {
     if (!app) return;
     NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] mutableCopy] ?: [NSMutableDictionary dictionary];
     if (output) d[app] = output; else [d removeObjectForKey:app];
     [d writeToFile:@MSOUTFILE atomically:YES];
+    msPublishSpeakerApps();
     notify_post(MSOUTNOTE);
     mslog(@"OUTPUT %@ -> %@", app, output ?: @"phone output");
     [NSNotificationCenter.defaultCenter postNotificationName:MSAppOutputsChanged object:nil];
@@ -2227,7 +2305,10 @@ static void msOpenApp(NSString *b) {
 @interface NSObject (MSMediaBridgePlaying)
 + (BOOL)isPlaying:(NSString *)b;
 @end
-@interface MSMixerView : UIView <UIGestureRecognizerDelegate>
+@interface MSMixerView : UIView <UIGestureRecognizerDelegate, UIScrollViewDelegate>
+@property (nonatomic) BOOL paged; // Mixer Volumes at Medium: one app per page, swiped sideways like the player
+@property (nonatomic, strong) UIPageControl *pageDots;
+- (void)msSetPaged:(BOOL)paged;
 @property (nonatomic, copy) NSArray *rowsData;
 @property (nonatomic, copy) NSDictionary *vols;
 @property (nonatomic) BOOL tracking;
@@ -2300,9 +2381,22 @@ static void msOpenApp(NSString *b) {
     [self scheduleOpenRefreshTick];
 }
 
+- (void)msSetPaged:(BOOL)paged {
+    if (paged == self.paged) return;
+    self.paged = paged;
+    [self rebuild];
+}
+
+- (void)scrollViewDidScroll:(UIScrollView *)sv {
+    if (!self.paged || !self.pageDots || sv.bounds.size.width < 1) return;
+    self.pageDots.currentPage = lround(sv.contentOffset.x / sv.bounds.size.width);
+}
+
 - (void)msModuleDidExpand {
     self.hidden = NO;
     activeMixerView = self;
+    if (!shownMixerViews) shownMixerViews = [NSHashTable weakObjectsHashTable];
+    [shownMixerViews addObject:self];
     npInfoAt = 0;
     refreshNPInfo();
     [self refresh];
@@ -2321,7 +2415,14 @@ static void msOpenApp(NSString *b) {
     [self.progressTimer invalidate];
     self.progressTimer = nil;
     self.seekingID = nil;
-    if (activeMixerView == self) activeMixerView = nil;
+    [shownMixerViews removeObject:self];
+    if (activeMixerView == self) {
+        // another mixer still showing (Mixer Volumes rows in Control Center after an expanded mixer closes)
+        // takes the updates over
+        activeMixerView = nil;
+        for (MSMixerView *v in shownMixerViews) if (!v.hidden) { activeMixerView = v; break; }
+        if (activeMixerView) [activeMixerView refresh];
+    }
     if (mixerOverride) {
         applyOverride(mixerOverridePrev);
         mslog(@"MIXER override restored to %@", mixerOverridePrev ?: @"cleared");
@@ -2456,17 +2557,18 @@ static void msOpenApp(NSString *b) {
             if (!native && !web && ![m[@"playing"] boolValue] && rst != 2) continue; // idle non-media apps are noise
             if (web) {
                 // WebKit keeps a page's audio session long after it stops (the tab moved on, the browser went to
-                // the background), which left a row behind. A web row that isn't playing stays a minute, or while
-                // web audio is Now Playing (a paused video can be resumed from it).
+                // the background), which left a row behind. A web row that isn't playing stays a minute after it
+                // last played, or while web audio is Now Playing (a paused video can be resumed from it). One that
+                // was never seen playing gets no row: apps with a web view (Amazon, a browser in the background)
+                // open a web audio session that stays idle, and it showed up in the mixer.
                 static NSMutableDictionary *webPlayedAt;
                 if (!webPlayedAt) webPlayedAt = [NSMutableDictionary dictionary];
                 NSString *wkey = m[@"host"] ?: d;
                 NSTimeInterval wnow = NSDate.date.timeIntervalSince1970;
                 if ([m[@"playing"] boolValue]) webPlayedAt[wkey] = @(wnow);
                 else {
-                    if (!webPlayedAt[wkey]) webPlayedAt[wkey] = @(wnow); // first seen idle: give it the minute
                     BOOL nowPlayingWeb = rowpid > 0 && rowpid == npOwnerPID;
-                    if (!nowPlayingWeb && wnow - [webPlayedAt[wkey] doubleValue] > 60) continue;
+                    if (!nowPlayingWeb && (!webPlayedAt[wkey] || wnow - [webPlayedAt[wkey] doubleValue] > 60)) continue;
                 }
             }
             m[@"displayID"] = d;
@@ -2771,6 +2873,12 @@ static void msOpenApp(NSString *b) {
 
 
 - (void)rebuild {
+    // paged: stay on the app shown before the rebuild
+    NSString *pageID = nil;
+    if (self.paged && self.rowsView.bounds.size.width > 1) {
+        NSInteger pi = lround(self.rowsView.contentOffset.x / self.rowsView.bounds.size.width);
+        for (UIView *rv in self.rowsContent.subviews) if (rv.tag == 8700 + pi) { pageID = rv.accessibilityIdentifier; break; }
+    }
     self.builtWidth = self.bounds.size.width;
     if (!self.rowsView) {
         UIScrollView *sv = [[UIScrollView alloc] initWithFrame:self.bounds];
@@ -2780,8 +2888,13 @@ static void msOpenApp(NSString *b) {
         sv.showsHorizontalScrollIndicator = NO;
         sv.delaysContentTouches = NO; // sliders and buttons answer at once; a drag elsewhere scrolls
         sv.tag = 999998;
+        sv.delegate = self;
         self.rowsView = sv;
     }
+    self.rowsView.pagingEnabled = self.paged;
+    self.rowsView.alwaysBounceHorizontal = self.paged;
+    self.rowsView.showsVerticalScrollIndicator = !self.paged;
+    self.pageDots = nil;
     for (UIView *v in [self.subviews copy]) if (v.tag != 999999 && v != self.rowsView) [v removeFromSuperview];
     [self.rowsContent removeFromSuperview];
     self.rowsContent = [[UIView alloc] initWithFrame:self.bounds];
@@ -2815,6 +2928,7 @@ static void msOpenApp(NSString *b) {
         return;
     }
     NSUInteger rowIndex = 0;
+    CGFloat topY = y; // paged: every page starts here (below the audio note, if shown)
     for (NSDictionary *row in self.rowsData) {
         rowIndex++;
         NSString *d = row[@"displayID"];
@@ -2826,7 +2940,12 @@ static void msOpenApp(NSString *b) {
         NSString *progID = webRow ? nil : d;
         BOOL hasProg = progID && pSetElapsedTime && msProgressFor(progID, [row[@"playing"] boolValue]) != nil;
         CGFloat rowH = hasProg ? 110 : 76; // room for the output button above the play button
-        UIView *rv = [[UIView alloc] initWithFrame:CGRectMake(10, y, w - 20, rowH)];
+        // paged: each row is a page, centered above the page dots
+        CGFloat pageH = self.bounds.size.height - (self.rowsData.count > 1 ? 14 : 0);
+        CGRect rowFrame = self.paged ? CGRectMake((rowIndex - 1) * w + 10, MAX(topY, (pageH - rowH) / 2), w - 20, rowH)
+                                     : CGRectMake(10, y, w - 20, rowH);
+        UIView *rv = [[UIView alloc] initWithFrame:rowFrame];
+        rv.tag = 8700 + (NSInteger)(rowIndex - 1);
         rv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
         rv.layer.cornerCurve = kCACornerCurveContinuous;
         rv.layer.cornerRadius = MAX(12.0, self.layer.cornerRadius - 4.0);
@@ -2873,9 +2992,12 @@ static void msOpenApp(NSString *b) {
         [rv addSubview:content];
         rv.backgroundColor = UIColor.clearColor;
 
-        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(rowPanned:)];
-        pan.delegate = self;
-        [rv addGestureRecognizer:pan];
+        // swipe left for Stop and Close; paged, a sideways swipe turns the page instead (the full mixer has them)
+        if (!self.paged) {
+            UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(rowPanned:)];
+            pan.delegate = self;
+            [rv addGestureRecognizer:pan];
+        }
 
         UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(12, (rowH - 36) / 2, 36, 36)];
         if (useHost) icon.image = [self iconFor:host];
@@ -3039,8 +3161,29 @@ static void msOpenApp(NSString *b) {
         [wave setRunning:[row[@"playing"] boolValue]];
         y += rowH + 8;
     }
-    self.rowsContent.frame = CGRectMake(0, 0, w, y + 2);
-    self.rowsView.contentSize = self.rowsContent.frame.size;
+    if (self.paged) {
+        NSUInteger n = self.rowsData.count;
+        CGFloat h = self.bounds.size.height;
+        self.rowsContent.frame = CGRectMake(0, 0, w * n, h);
+        self.rowsView.contentSize = self.rowsContent.frame.size;
+        NSInteger page = 0;
+        for (NSUInteger i = 0; i < n; i++) if (pageID && [self.rowsData[i][@"displayID"] isEqualToString:pageID]) page = i;
+        self.rowsView.contentOffset = CGPointMake(page * w, 0);
+        if (n > 1) {
+            UIPageControl *dots = [[UIPageControl alloc] initWithFrame:CGRectMake(0, h - 18, w, 14)];
+            dots.numberOfPages = n;
+            dots.currentPage = page;
+            dots.userInteractionEnabled = NO;
+            dots.transform = CGAffineTransformMakeScale(0.7, 0.7);
+            dots.pageIndicatorTintColor = [UIColor colorWithWhite:1 alpha:0.3];
+            dots.currentPageIndicatorTintColor = UIColor.whiteColor;
+            [self addSubview:dots];
+            self.pageDots = dots;
+        }
+    } else {
+        self.rowsContent.frame = CGRectMake(0, 0, w, y + 2);
+        self.rowsView.contentSize = self.rowsContent.frame.size;
+    }
     [self updateProgress];
 }
 
@@ -3308,6 +3451,7 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
     NSUInteger idx = btn.tag - 1;
     if (idx >= self.rowsData.count) return;
     NSString *d = self.rowsData[idx][@"displayID"];
+    msGroupBreak(d); // a tap on one row breaks any universal group (see msPlaybackAll)
     static BOOL inFlight;
     if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
         if (inFlight) { mslog(@"MIXER web toggle dropped: busy"); return; }
@@ -3693,10 +3837,17 @@ static NSDictionary *msSkipOptions(unsigned int cmd, NSString *b) {
 + (void)send:(unsigned int)cmd toApp:(NSString *)b {
     msMarkPress();
     if (!b.length) return;
+    if (cmd <= 2) msGroupBreak(b); // a single-app press (screen page or named command) breaks the universal group
     // the last-played page (nothing is playing): play goes to the app by bundle ID, launching it if closed
     BOOL listed = NO;
     for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) { listed = YES; break; }
-    if (!listed && cmd == 1) { mslog(@"MODULE pause for %@: no player page, nothing to pause", b); return; }
+    // A pause must never start an app: the last-played branches below turn a play/pause/toggle press into
+    // play, which suits that page's only button but not a pause that arrives once the app's page is gone.
+    // Other unlisted bundles still fall through: a hidden app's session has no page but is pausable.
+    if (cmd == 1 && !listed && [[self lastPlayed][@"bundleID"] isEqualToString:b]) {
+        mslog(@"MODULE pause %@ ignored: no player page", b);
+        return;
+    }
     if (!listed && [[self lastPlayed][@"bundleID"] isEqualToString:b] && pSendCommandToApp && ![b hasPrefix:@"com.apple."]) {
         // Another maker's app: iOS's launch-for-playback can't start most of them and plays Apple Music
         // instead (seen with Plexamp). Start the app in the background here and send play once it is up.
@@ -3914,6 +4065,116 @@ static NSString *msNameOf(NSString *b) {
 }
 static NSString *msPercent(double v) { return [NSString stringWithFormat:@"%ld%%", lround(v * 100)]; }
 
+// mixerctl with no app acts on every player, not only Now Playing: the page list plus any playing audio
+// session without a page (a hidden app). Sessions are joined to pages by pid, because an app's player can
+// report a different bundle than its audio session (Podcast This: PodcastThis.<hash>.unsigned for the
+// player, com.saihgupr.podcastthis for the session); the page's bundle is the one commands can address.
+// Pause targets what is playing, play targets what is paused; an app paused from the iPhone counts as
+// paused, so a pause leaves it alone.
+static NSArray<NSString *> *msCommandTargets(BOOL wantPlaying) {
+    NSMutableDictionary<NSNumber *, NSNumber *> *sessionPlayingByPID = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSNumber *, NSString *> *sessionIDByPID = [NSMutableDictionary dictionary];
+    for (NSDictionary *s in [NSArray arrayWithContentsOfFile:msSessionsPath()]) {
+        NSString *d = s[@"displayID"];
+        if (![d isKindOfClass:NSString.class] || !d.length) continue;
+        if ([s[@"category"] isEqualToString:@"AmbientSound"] || [s[@"mixes"] boolValue]) continue;
+        int pid = [s[@"pid"] intValue];
+        if (pid <= 0 || kill(pid, 0) != 0) continue;
+        sessionPlayingByPID[@(pid)] = @([s[@"playing"] boolValue]);
+        sessionIDByPID[@(pid)] = d;
+    }
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    NSMutableSet<NSNumber *> *seenPIDs = [NSMutableSet set];
+    for (NSDictionary *item in appList) {
+        NSString *b = item[@"bundleID"];
+        if (![b isKindOfClass:NSString.class] || !b.length) continue;
+        int pid = [item[@"pid"] intValue];
+        if (pid > 0) [seenPIDs addObject:@(pid)];
+        BOOL playing = [MSMediaBridge isPlaying:b] || [sessionPlayingByPID[@(pid)] boolValue];
+        if (playing == wantPlaying) [out addObject:b];
+    }
+    // a playing session with no page is a hidden app; its session ID is the app's bundle, which a command
+    // can address. The shared WebKit process has no bundle of its own (its web audio page is "__stock").
+    if (wantPlaying) {
+        for (NSNumber *pid in sessionPlayingByPID) {
+            if (![sessionPlayingByPID[pid] boolValue] || [seenPIDs containsObject:pid]) continue;
+            NSString *d = sessionIDByPID[pid];
+            if (!d || [d isEqualToString:@"com.apple.WebKit.GPU"]) continue;
+            [out addObject:d];
+        }
+    }
+    return out;
+}
+
+// Universal play/pause (no app named): pause targets what is playing, play resumes what is paused, and
+// toggle pauses when anything is playing. A pause remembers the exact set it paused; the next play/toggle
+// resumes that set. A single-app tap in between (msGroupBreak) replaces the set with that one app, which
+// universal play/pause then acts on alone. Returns NO when there is nothing to act on, so the caller can
+// fall back to its single-app/original send. Runs on the main queue, like msRunCommand.
+static BOOL msPlaybackAll(unsigned int verbCmd, NSString **outMsg) {
+    unsigned int c = verbCmd;
+    NSArray<NSString *> *targets = nil;
+    if (c == 2) { // toggle: pause when anything is playing, otherwise resume below
+        targets = msCommandTargets(YES);
+        if (targets.count) c = 1;
+        else { c = 0; targets = nil; }
+    } else if (c == 1) { // pause: what is playing (msCommandTargets' YES = currently playing)
+        targets = msCommandTargets(YES);
+    }
+    if (c == 1) {
+        if (!targets.count) return NO;
+        msGroupPaused = [targets mutableCopy];
+        msSingleAnchor = targets.count == 1 ? [targets.firstObject copy] : nil;
+    } else { // play, or toggle with nothing playing: resume
+        c = 0;
+        if (msGroupPaused.count) {
+            NSMutableSet<NSString *> *listed = [NSMutableSet set];
+            for (NSDictionary *item in appList) if ([item[@"bundleID"] length]) [listed addObject:item[@"bundleID"]];
+            NSSet<NSString *> *pausedNow = [NSSet setWithArray:msCommandTargets(NO)];
+            NSMutableArray<NSString *> *keep = [NSMutableArray array];
+            for (NSString *b in msGroupPaused)
+                if (![MSMediaBridge isPlaying:b] && ([listed containsObject:b] || [pausedNow containsObject:b])) [keep addObject:b];
+            targets = keep;
+            msGroupPaused = nil; // consumed, even if nothing on the list can resume any more
+        } else if (msSingleAnchor.length) {
+            targets = @[msSingleAnchor];
+        } else {
+            targets = msCommandTargets(NO);
+        }
+        if (!targets.count) return NO;
+    }
+    // A send to an app that isn't Now Playing makes it Now Playing first (60-130 ms on iOS 17), so the sends go
+    // 0.3 s apart. The Now Playing app goes first: it needs no switch and answers at once.
+    NSString *npApp = overriddenBundle ?: baseNowPlaying;
+    if (npApp.length && [targets containsObject:npApp] && ![targets.firstObject isEqualToString:npApp]) {
+        NSMutableArray *ordered = [targets mutableCopy];
+        [ordered removeObject:npApp];
+        [ordered insertObject:npApp atIndex:0];
+        targets = ordered;
+    }
+    for (NSUInteger i = 0; i < targets.count; i++) {
+        NSString *t = targets[i];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            msInFanOut = YES;
+            [MSMediaBridge send:c toApp:t];
+            msInFanOut = NO;
+        });
+    }
+    if (outMsg) {
+        NSMutableArray *names = [NSMutableArray array];
+        for (NSUInteger i = 0; i < targets.count; i++) {
+            if (i == 3) {
+                [names addObject:[NSString stringWithFormat:@"+%lu", (unsigned long)(targets.count - 3)]];
+                break;
+            }
+            [names addObject:msNameOf(targets[i])];
+        }
+        *outMsg = [NSString stringWithFormat:@"%@ %@", c == 0 ? @"Playing" : @"Paused", [names componentsJoinedByString:@", "]];
+    }
+    mslog(@"UNIVERSAL %@ -> %@", c == 0 ? @"play" : @"pause", [targets componentsJoinedByString:@","]);
+    return YES;
+}
+
 static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     NSString *verb = args.firstObject.lowercaseString ?: @"";
     NSArray *rest = args.count > 1 ? [args subarrayWithRange:NSMakeRange(1, args.count - 1)] : @[];
@@ -3988,6 +4249,13 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     }
     NSDictionary *cmds = @{@"play": @0, @"pause": @1, @"toggle": @2, @"next": @4, @"previous": @5};
     if (cmds[verb]) {
+        unsigned int verbCmd = [cmds[verb] unsignedIntValue];
+        // No app named: universal play/pause over every player (msPlaybackAll); empty there means the
+        // single-app fallbacks below (Now Playing / last played).
+        if (!restText.length && verbCmd <= 2 && msPlayAllOn) {
+            NSString *msg = nil;
+            if (msPlaybackAll(verbCmd, &msg)) OK(msg);
+        }
         NSString *b = nil;
         if (restText.length) {
             b = msResolveApp(restText);
@@ -4007,6 +4275,7 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
             }
             if (c == 2) c = webPlaying ? 1 : 0;
             if (c <= 1 && (c == 1) != webPlaying) OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), webPlaying ? @"Playing" : @"Paused"]));
+            msGroupBreak(b); // a named command is a single-app press: it breaks any universal group
             if (![MSMediaBridge sendWeb:c pid:webPid]) FAIL(([NSString stringWithFormat:@"%@ can't be controlled until it plays", msNameOf(b)]));
             NSArray *words = @[@"Playing", @"Paused", @"", @"", @"Next Track", @"Previous Track"];
             OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), c < words.count ? words[c] : @"Sent"]));
@@ -4015,6 +4284,7 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         BOOL listed = NO;
         for (NSDictionary *item in appList) if ([item[@"bundleID"] isEqualToString:b]) { listed = YES; break; }
         if (!listed && c == 0 && ![b isEqualToString:[MSMediaBridge lastPlayed][@"bundleID"]]) {
+            msGroupBreak(b); // a named command is a single-app press: it breaks any universal group
             // an app with no player page yet (closed, or open with nothing played): start it the way the
             // last-played page does. Apple's players launch for playback; other apps start in the background.
             if ([b hasPrefix:@"com.apple."] && pSendCommandToApp) pSendCommandToApp(0, NULL, NULL, (__bridge CFStringRef)b, 1, mrq, ^(id unused) {});
@@ -4082,6 +4352,124 @@ static void msHandleCommands(void) {
 // the hooks into Apple's media module (swiping its pages, its play/pause state and presses) were removed:
 // Mixer Player (playermodule/) is the media module now.
 
+// Universal pause/play from elsewhere: a bare MRMediaRemoteSendCommand only reaches the Now Playing app.
+// RemoteCompanion's CLI commands (rc pause / play / playpause) send exactly that, from its RemoteCommand
+// dylib in this same SpringBoard process, so take those calls over and fan them out to every player
+// (msPlaybackAll). RC's handlers ask MRMediaRemoteGetNowPlayingApplicationIsPlaying first and send from
+// its completion block (a tail call, so the send's own return address points into libdispatch, not RC):
+// wrap that completion when RC calls it and flag the send made while it runs. Everything else (Mixer's
+// own sends, other tweaks, RC's other features) passes through. RC sends its pause as a toggle (2) and
+// its playpause as play/pause by the Now Playing app's state, which msPlaybackAll's toggle covers —
+// except that state can say paused while apps are in fact playing, so a bare play that resumes nothing
+// but finds apps playing is read as a toggle in msHookedSendCommand below.
+static Boolean (*msOrigSendCommand)(unsigned int cmd, NSDictionary *opts);
+static _Thread_local BOOL msRCInFlight; // set while an RC is-playing completion block runs, on its thread
+static _Thread_local BOOL msRCAnswerNo; // the is-playing answer RC was just told on that thread
+static NSString *msCallerImage(void *returnAddress) {
+    // arm64e signs the return address (PAC): strip the top bits or dladdr finds nothing
+    uintptr_t p = (uintptr_t)returnAddress & 0x0000FFFFFFFFFFFFULL;
+    Dl_info info;
+    if (!p || !dladdr((void *)p, &info) || !info.dli_fname) return nil;
+    return @(info.dli_fname);
+}
+// SpringBoard asks is-playing several times a second while media plays: look each call site up once
+// (dladdr walks the loaded images) and keep the answer. Call sites are few and fixed for the process's life.
+static BOOL msCallerIsRC(void *returnAddress) {
+    static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
+    static NSMutableDictionary<NSNumber *, NSNumber *> *known;
+    // arm64e signs return addresses with the stack pointer mixed in: strip the signature, or one call site
+    // gives a new key every time
+    NSNumber *key = @((uintptr_t)returnAddress & 0x0000FFFFFFFFFFFFULL);
+    os_unfair_lock_lock(&lock);
+    NSNumber *hit = known[key];
+    os_unfair_lock_unlock(&lock);
+    if (hit) return hit.boolValue;
+    NSString *img = msCallerImage(returnAddress);
+    BOOL rc = [img containsString:@"RemoteCommand"] || [img containsString:@"RemoteCompanion"];
+    os_unfair_lock_lock(&lock);
+    if (!known) known = [NSMutableDictionary dictionary];
+    if (known.count < 256) known[key] = @(rc);
+    os_unfair_lock_unlock(&lock);
+    return rc;
+}
+typedef void (^MRIsPlayingBlock)(Boolean isPlaying);
+static void (*msOrigGetIsPlaying)(dispatch_queue_t queue, MRIsPlayingBlock block);
+static void msHookedGetIsPlaying(dispatch_queue_t queue, MRIsPlayingBlock block) {
+    // off: straight through, before the caller lookup
+    if (!msPlayAllOn) { if (msOrigGetIsPlaying) msOrigGetIsPlaying(queue, block); return; }
+    BOOL fromRC = msCallerIsRC(__builtin_return_address(0));
+    if (block && fromRC && msOrigGetIsPlaying) {
+        MRIsPlayingBlock orig = [block copy];
+        msOrigGetIsPlaying(queue, ^(Boolean isPlaying) {
+            msRCInFlight = YES;
+            msRCAnswerNo = !isPlaying;
+            orig(isPlaying);
+            msRCInFlight = NO;
+        });
+        return;
+    }
+    if (msOrigGetIsPlaying) msOrigGetIsPlaying(queue, block);
+}
+static Boolean msHookedSendCommand(unsigned int cmd, NSDictionary *opts) {
+    BOOL fromRC = msRCInFlight;
+    BOOL answerNo = msRCAnswerNo;
+    if (cmd <= 2 && (!opts || !opts.count) && fromRC && msPlayAllOn && !msOff()) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (!msPlaybackAll(cmd, NULL)) {
+                // RC's playpause sends play when Now Playing's is-playing says paused. With apps in
+                // fact playing (and nothing paused to resume), that answer was wrong: read the play
+                // as the toggle it meant and pause every player.
+                if (cmd == 0 && answerNo && msCommandTargets(YES).count && msPlaybackAll(2, NULL)) {
+                    mslog(@"UNIVERSAL bare play with apps playing: read as toggle");
+                } else {
+                    mslog(@"UNIVERSAL no targets for cmd %u, original sent", cmd);
+                    if (msOrigSendCommand) msOrigSendCommand(cmd, opts);
+                }
+            }
+        });
+        return 1;
+    }
+    return msOrigSendCommand ? msOrigSendCommand(cmd, opts) : 0;
+}
+
+// A play/pause press from headphones (AirPods, other Bluetooth headphones, a wired headset button): Mixer's
+// mediaremoted part (headset/) reports it, and iOS sends the command to the Now Playing app as usual. With
+// Play and Pause All on, the other apps follow. A pause or play goes out at once (the Now Playing app getting
+// it twice changes nothing); a toggle waits for the Now Playing app to answer and follows where it went.
+static void msHeadsetPress(uint64_t state) {
+    unsigned int type = (unsigned int)(state & 0xff);
+    NSString *from = (state & 0x100) ? @"Bluetooth" : (state & 0x400) ? @"headset button" : @"accessory";
+    if (!msPlayAllOn || msOff() || type > 2) { mslog(@"HEADSET %u from %@: Play and Pause All off", type, from); return; }
+    static NSTimeInterval last;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - last < 0.3) return; // one press, reported once
+    last = now;
+    mslog(@"HEADSET %u from %@", type, from);
+    if (type <= 1) { msPlaybackAll(type, NULL); return; }
+    NSString *np = [overriddenBundle ?: baseNowPlaying copy];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        BOOL npPlaying = np.length && [MSMediaBridge isPlaying:np];
+        mslog(@"HEADSET toggle: %@ now %@", np ?: @"no Now Playing app", npPlaying ? @"playing" : @"paused");
+        msPlaybackAll(npPlaying ? 0 : 1, NULL);
+    });
+}
+
+// Hooked only once Play and Pause All is turned on, so nothing of it runs for everyone else. Turning it off
+// again leaves the hooks in place until a respring, passing every call straight through.
+static void msInstallPlayAllHooks(void) {
+    static BOOL sendHooked;
+    if (sendHooked || !pSendCommand) return;
+    typedef void (*MSHookFunction_t)(void *symbol, void *replace, void **result);
+    MSHookFunction_t hookFn = (MSHookFunction_t)dlsym(RTLD_DEFAULT, "MSHookFunction");
+    if (!hookFn) { mslog(@"universal send hook: MSHookFunction missing, bare sends stay single-app"); return; }
+    sendHooked = YES;
+    hookFn((void *)pSendCommand, (void *)msHookedSendCommand, (void **)&msOrigSendCommand);
+    void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
+    void *getIsPlaying = h ? dlsym(h, "MRMediaRemoteGetNowPlayingApplicationIsPlaying") : NULL;
+    if (getIsPlaying) hookFn(getIsPlaying, (void *)msHookedGetIsPlaying, (void **)&msOrigGetIsPlaying);
+    mslog(@"universal send hook installed (bare RC sends fan out to every player)");
+}
+
 static void resolveMediaRemote(void) {
     void *h = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_NOW);
     if (!h) { mslog(@"MediaRemote dlopen failed"); return; }
@@ -4109,6 +4497,7 @@ static void resolveMediaRemote(void) {
         mslog(@"send: %@", pSendCommandToPlayer ? @"MRMediaRemoteSendCommandToPlayer (no WithResult)" : @"NONE");
     }
     pSendCommand = (typeof(pSendCommand))dlsym(h, "MRMediaRemoteSendCommand");
+    if (msPlayAllOn) msInstallPlayAllHooks(); // otherwise once the setting is turned on
     pSetElapsedTime = (typeof(pSetElapsedTime))dlsym(h, "MRMediaRemoteSetElapsedTime");
     pSendCommandToApp = (typeof(pSendCommandToApp))dlsym(h, "MRMediaRemoteSendCommandToApp");
     pSetOverriddenNowPlayingApplication = (typeof(pSetOverriddenNowPlayingApplication))dlsym(h, "MRMediaRemoteSetOverriddenNowPlayingApplication");
@@ -4249,16 +4638,40 @@ static void resolveMediaRemote(void) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             msWriteBoostPlist();
             msRestoreSpeakerVolume();
+            msPublishSpeakerApps();
             msStartAudioHealth();
+            // YTHideProgress's setting changed: the mixer's YouTube row gains or loses its progress bar
+            int ythpTok;
+            notify_register_dispatch(MSYTHPSTATE, &ythpTok, dispatch_get_main_queue(), ^(int t) { refreshAppList(); });
         });
         int prefsToken;
         notify_register_dispatch("com.goldenappleguy.mixer/changed", &prefsToken, dispatch_get_main_queue(), ^(int t) {
             msReloadPrefs();
+            if (msPlayAllOn) msInstallPlayAllHooks();
             msClampBoost();
             msWriteBoostPlist(); // the limiter settings reach the audio part at once
             if (activeMixerView && !activeMixerView.hidden) [activeMixerView rebuild];
             msWriteMixFilter();
             msPublishMixing();
+        });
+        // an app's output menu (app/Tweak.x, in place of iOS's picker): state = pid * 2, plus 1 for the iPhone Speaker
+        int appOutputToken;
+        notify_register_dispatch("com.goldenappleguy.mixer/appoutput", &appOutputToken, dispatch_get_main_queue(), ^(int t) {
+            uint64_t st = 0;
+            notify_get_state(t, &st);
+            int pid = (int)(st >> 1);
+            Class sac = NSClassFromString(@"SBApplicationController");
+            id ctl = [sac respondsToSelector:@selector(sharedInstance)] ? [sac performSelector:@selector(sharedInstance)] : nil;
+            id a = pid > 0 && [ctl respondsToSelector:@selector(applicationWithPid:)] ? ((id (*)(id, SEL, int))objc_msgSend)(ctl, @selector(applicationWithPid:), pid) : nil;
+            NSString *b = [a respondsToSelector:@selector(bundleIdentifier)] ? [a performSelector:@selector(bundleIdentifier)] : nil;
+            if (!b.length || !msMultiOutput()) { mslog(@"OUTPUT app menu: pid %d not found", pid); return; }
+            msSetAppOutput(b, (st & 1) ? @"speaker" : nil);
+        });
+        int headsetToken;
+        notify_register_dispatch("com.goldenappleguy.mixer/headset", &headsetToken, dispatch_get_main_queue(), ^(int t) {
+            uint64_t st = 0;
+            notify_get_state(t, &st);
+            msHeadsetPress(st);
         });
         int cmdToken;
         notify_register_dispatch("com.goldenappleguy.mixer/cmd", &cmdToken, dispatch_get_main_queue(), ^(int t) { msHandleCommands(); });

@@ -238,6 +238,16 @@ static void MSRegisterSelectedFirstListController(void) {
         _chosenRows = matching(@"dependsOn", @"MixMode");
         PSSpecifier *mode = matching(@"key", @"MixMode").firstObject;
         if (!(mode && [[self readPreferenceValue:mode] boolValue])) [specifiers removeObjectsInArray:_chosenRows];
+        // rows for outputs that exist only on iOS 17 and later (per-app speaker output)
+        BOOL ios17 = NO;
+        if (@available(iOS 17.0, *)) ios17 = YES;
+        if (!ios17) [specifiers removeObjectsInArray:matching(@"minOS", @"17")];
+        if (!ios17) for (PSSpecifier *g in matching(@"label", @"Volume Boost")) {
+            NSString *f = [g propertyForKey:@"footerText"];
+            NSRange r = [f rangeOfString:@"Speaker Boost raises"];
+            NSRange end = r.location == NSNotFound ? r : [f rangeOfString:@"limiter. " options:0 range:NSMakeRange(r.location, f.length - r.location)];
+            if (end.location != NSNotFound) [g setProperty:[f stringByReplacingCharactersInRange:NSMakeRange(r.location, NSMaxRange(end) - r.location) withString:@""] forKey:@"footerText"];
+        }
         PSSpecifier *ccGroup = matching(@"id", @"ControlCenterGroup").firstObject;
         NSString *footer = MSPlayerModuleFooter();
         if (ccGroup && footer) [ccGroup setProperty:footer forKey:@"footerText"];
@@ -257,10 +267,14 @@ static int MSPlayerModuleAdded(void) {
     return -1;
 }
 static NSString *MSPlayerModuleFooter(void) {
+    // the output volume modules are only installed on iOS 17 and later (see postinst)
+    BOOL outputs = NO;
+    if (@available(iOS 17.0, *)) outputs = YES;
+    NSString *more = outputs ? MSLocalized(@" The output volume modules each set the level of one output.") : @"";
     switch (MSPlayerModuleAdded()) {
-        case 1: return MSLocalized(@"Mixer Player is in Control Center. It has the player pages and volume mixer. The output volume modules each set the level of one output.");
-        case 0: return MSLocalized(@"Mixer Player isn't in Control Center yet. Add it there to get the player pages and volume mixer. The output volume modules each set the level of one output.");
-        default: return nil; // keep the plist's general footer
+        case 1: return [MSLocalized(@"Mixer Player is in Control Center. It has the player pages and volume mixer.") stringByAppendingString:more];
+        case 0: return [MSLocalized(@"Mixer Player isn't in Control Center yet. Add it there to get the player pages and volume mixer.") stringByAppendingString:more];
+        default: return outputs ? nil : MSLocalized(@"The player pages and volume mixer are in the Mixer Player module, added in Control Center settings.");
     }
 }
 

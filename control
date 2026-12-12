@@ -1,6 +1,6 @@
 Package: com.goldenappleguy.mixer
 Name: Mixer
-Version: 1.1.0
+Version: 1.1.1
 Description: A Control Center player with a page for every app playing audio, a per-app volume mixer, and apps that play at the same time.
 Maintainer: GoldenAppleGuy
 Author: GoldenAppleGuy
