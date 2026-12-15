@@ -12,6 +12,8 @@
 #define MS_DOMAIN CFSTR("com.goldenappleguy.mixer")
 #define MS_CHANGED CFSTR("com.goldenappleguy.mixer/changed")
 
+BOOL MSRegisterAppAudioControllers(void); // MSAppAudio.m
+static BOOL msAppAudioReady; // AltList is there: Settings > App Audio can show
 @interface MSRootListController : PSListController <UIColorPickerViewControllerDelegate>
 - (void)refreshAppearanceRows;
 @end
@@ -218,6 +220,7 @@ static void MSRegisterSelectedFirstListController(void) {
     if (self == [MSRootListController class]) {
         dlopen([MSJailbreakRoot() stringByAppendingPathComponent:@"Library/Frameworks/AltList.framework/AltList"].fileSystemRepresentation, RTLD_NOW);
         MSRegisterSelectedFirstListController();
+        msAppAudioReady = MSRegisterAppAudioControllers();
     }
 }
 
@@ -247,6 +250,13 @@ static void MSRegisterSelectedFirstListController(void) {
             NSRange r = [f rangeOfString:@"Speaker Boost raises"];
             NSRange end = r.location == NSNotFound ? r : [f rangeOfString:@"limiter. " options:0 range:NSMakeRange(r.location, f.length - r.location)];
             if (end.location != NSNotFound) [g setProperty:[f stringByReplacingCharactersInRange:NSMakeRange(r.location, NSMaxRange(end) - r.location) withString:@""] forKey:@"footerText"];
+        }
+        if (!msAppAudioReady) [specifiers removeObjectsInArray:matching(@"id", @"AppAudio")];
+        for (PSSpecifier *g in matching(@"label", @"Volume Mixer")) { // App Audio: no output before iOS 17, nor without AltList
+            NSString *f = [g propertyForKey:@"footerText"];
+            if (!msAppAudioReady) f = [f stringByReplacingOccurrencesOfString:@" App Audio sets an app's volume and output before it plays." withString:@""];
+            else if (!ios17) f = [f stringByReplacingOccurrencesOfString:@"volume and output before" withString:@"volume before"];
+            if (f) [g setProperty:f forKey:@"footerText"];
         }
         PSSpecifier *ccGroup = matching(@"id", @"ControlCenterGroup").firstObject;
         NSString *footer = MSPlayerModuleFooter();

@@ -28,6 +28,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 
 - **Volume per app**: a slider for every app playing, each with its own output button.
 - **Always Show**: keeps an app's row while the app is open, so its volume can be set before it plays.
+- **App Audio**: Settings > Volume Mixer lists every app. Pick one to set its volume, and on iOS 17 and later its output, before it plays.
 - **Time Remaining**: shows the time left instead of the length.
 - **Mixer Volumes**: a Control Center module for the mixer alone. As a button it opens the mixer; at Medium or Large (Settings > Volume Mixer) it shows the mixer rows right in Control Center, one app per page at Medium.
 
@@ -41,6 +42,10 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
   - **iPhone Speaker Volume** sets the level of apps sent to the iPhone speaker. Alarms and ringtones keep their own level.
   - **Main Output Volume** sets the phone's own output, like the stock volume slider.
   - **Output Volume** does either: a long press picks which.
+  - The sliders look like the stock volume slider, and show on the lock screen. In landscape they are three tall.
+- **Headphone controls**: the expanded Output Volume module has noise control, Conversation Awareness and Spatial Audio for headphones that have them, with their battery levels. Battery levels also show in the output choices in Mixer and inside apps.
+- **Volume buttons**: while the phone plays through headphones or another output, the buttons change the iPhone speaker by the same step, and a slider for each output shows in iOS's own volume style. Settings > Volume Buttons > Change All Outputs (on by default).
+- The iPhone speaker's volume can be set whether or not anything plays there.
 
 ### Volume Boost
 

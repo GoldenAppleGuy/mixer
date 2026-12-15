@@ -407,8 +407,11 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
 - (void)artTapped:(UITapGestureRecognizer *)gr {
     MSPlayerPage *p = [self pageFor:gr.view];
     Class br = bridge();
-    SEL open = NSSelectorFromString(@"openApp:");
-    if (p.bundleID && [br respondsToSelector:open]) ((void (*)(id, SEL, NSString *))objc_msgSend)(br, open, p.bundleID);
+    // from: lets Mixer open it through this module's Control Center context, which asks to unlock first when locked
+    SEL openFrom = NSSelectorFromString(@"openApp:from:"), open = NSSelectorFromString(@"openApp:");
+    if (!p.bundleID) return;
+    if ([br respondsToSelector:openFrom]) ((void (*)(id, SEL, NSString *, UIView *))objc_msgSend)(br, openFrom, p.bundleID, gr.view);
+    else if ([br respondsToSelector:open]) ((void (*)(id, SEL, NSString *))objc_msgSend)(br, open, p.bundleID);
 }
 - (void)nextTapped:(UIButton *)b { [self send:([self pageFor:b].skipForward > 0 ? 17 : 4) from:b]; }
 
@@ -496,6 +499,8 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
 - (CGFloat)preferredExpandedContentHeight { return MSExpandedHeight(self); }
 - (CGFloat)preferredExpandedContentWidth { return MSExpandedWidth(self); }
 - (BOOL)providesOwnPlatter { return NO; }
+// UIKit hides a view controller's views on the lock screen unless it answers YES (Apple's modules all do)
+- (BOOL)_canShowWhileLocked { return YES; }
 - (BOOL)shouldBeginTransitionToExpandedContentModule { return NSClassFromString(@"MSMixerView") != nil; }
 - (void)willTransitionToExpandedContentMode:(BOOL)expanded {
     if (expanded) {

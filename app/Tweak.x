@@ -6,6 +6,7 @@
 //    playback. When the reported rate changes, invalidate the playback state of the app's PiP controllers.
 #import <UIKit/UIKit.h>
 #import "../MXLog.h"
+#import "../MXBattery.h"
 #import <MediaPlayer/MediaPlayer.h>
 #import <AVKit/AVKit.h>
 #import <notify.h>
@@ -482,7 +483,14 @@ static __weak MSOutputCard *msOpenCard;
     BOOL speaker = msOnSpeaker();
     NSMutableArray *rows = [NSMutableArray array];
     NSMutableDictionary *phone = [@{@"id": @"phone", @"title": name ?: @"Phone Output", @"symbol": symbol ?: @"airplayaudio", @"on": @(!(speaker && !builtIn))} mutableCopy];
-    if (name && ![name isEqualToString:@"Phone Output"]) phone[@"subtitle"] = @"Phone Output"; // not the same words twice
+    if (name && ![name isEqualToString:@"Phone Output"]) { // not the same words twice
+        static int batteryTok = -1;
+        if (batteryTok == -1 && notify_register_check(MXBATTERYNOTE, &batteryTok) != NOTIFY_STATUS_OK) batteryTok = -1;
+        uint64_t b = 0;
+        if (batteryTok != -1 && !builtIn) notify_get_state(batteryTok, &b);
+        NSString *levels = mxBatteryText(b);
+        phone[@"subtitle"] = levels ? [@"Phone Output  ·  " stringByAppendingString:levels] : @"Phone Output";
+    }
     [rows addObject:phone];
     if (!builtIn) [rows addObject:@{@"id": @"speaker", @"title": @"iPhone Speaker", @"symbol": @"iphone.gen3", @"on": @(speaker)}];
     self.rows = rows;
@@ -734,6 +742,8 @@ static void republish(void) {
         int volWatch;
         notify_register_dispatch(SPKVOL, &volWatch, dispatch_get_main_queue(), ^(int t) { if (msOnSpeaker()) msTellVolumeControllers(); });
         dispatch_async(dispatch_get_main_queue(), ^{ msApplyRoutePreference(@"launch"); msFetchPhoneRoute(); });
+        int batteryWatch; // the headphones' battery levels changed: an open output card shows the new ones
+        notify_register_dispatch(MXBATTERYNOTE, &batteryWatch, dispatch_get_main_queue(), ^(int t) { msRefreshOutputMenu(); });
         int token;
         NSString *name = [@"com.goldenappleguy.mixer.republish." stringByAppendingString:bundle];
         notify_register_dispatch(name.UTF8String, &token, dispatch_get_main_queue(), ^(int t) { republish(); });

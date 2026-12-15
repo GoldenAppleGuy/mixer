@@ -62,8 +62,13 @@ static CGFloat MSExpandedWidth(UIViewController *vc) {
     _size = MSVolumesSize();
 }
 
+// Landscape Control Center doesn't scroll down, so a 4-wide module landed below the screen: there it stays a button
+- (BOOL)isLandscape {
+    CGSize s = MSControlCenterSize(self);
+    return s.width > s.height;
+}
 - (BOOL)inlineMode {
-    return _size > 0 && NSClassFromString(@"MSMixerView") != nil;
+    return _size > 0 && !self.isLandscape && NSClassFromString(@"MSMixerView") != nil;
 }
 
 - (void)msSizeChanged {
@@ -115,6 +120,11 @@ static CGFloat MSExpandedWidth(UIViewController *vc) {
 
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
+    // turned between portrait and landscape: rows in portrait, a button in landscape
+    if (!_expanded && self.viewIfLoaded.window) {
+        if (self.inlineMode) { if (!_shown) [self showMixer]; } // guarded: showMixer reorders subviews, which lays out again
+        else [self hideMixer];
+    }
     if (_mixer.superview == self.view) {
         _mixer.frame = self.view.bounds;
         [self matchCorners];
@@ -149,6 +159,8 @@ static CGFloat MSExpandedWidth(UIViewController *vc) {
     return MSExpandedWidth(self);
 }
 
+// UIKit hides a view controller's views on the lock screen unless it answers YES (Apple's modules all do)
+- (BOOL)_canShowWhileLocked { return YES; }
 - (BOOL)providesOwnPlatter {
     return NO;
 }
@@ -216,7 +228,8 @@ static void MSVolumesPrefsChanged(CFNotificationCenterRef c, void *observer, CFS
 // CCSupport (CCSGetModuleSizeAtRuntime in Info.plist): the module's size in Control Center's grid
 - (MSLayoutSize)moduleSizeForOrientation:(int)orientation {
     NSInteger n = MSVolumesSize();
-    if (!n || !NSClassFromString(@"MSMixerView")) return (MSLayoutSize){1, 1};
+    // CCSupport passes 1 for landscape, 0 for portrait
+    if (!n || orientation == 1 || !NSClassFromString(@"MSMixerView")) return (MSLayoutSize){1, 1};
     return (MSLayoutSize){4, (unsigned long long)n};
 }
 

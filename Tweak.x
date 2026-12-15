@@ -1,6 +1,7 @@
 #import <os/lock.h>
 #import <Foundation/Foundation.h>
 #import "MXLog.h"
+#import "MXBattery.h"
 #import <UIKit/UIKit.h>
 #import <AVFoundation/AVFoundation.h>
 #import "CRButtonLook.h"
@@ -1910,6 +1911,409 @@ static void msRestoreSpeakerVolume(void) {
         mslog(@"OUTPUT speaker volume restored to %.0f%%", [v floatValue] * 100);
     }
 }
+// ---- volume buttons with two outputs (iOS 17+, Settings > Volume Buttons). While the phone's output is headphones (or a
+// car, AirPlay), a press moves it and the iPhone Speaker by the same step, and Mixer's own volume display shows a slider for each
+// (iOS's display shows only one). Otherwise the buttons work as usual. Main thread.
+static id msVolumeController(void);
+static BOOL msRouteIsBuiltIn(void);
+static NSString *msRouteSymbol(void);
+#define MSOVCHANGED "com.goldenappleguy.mixer.outputvolume.changed"
+static NSUserDefaults *msOutputVolumeDefaults(void) {
+    static NSUserDefaults *d; static dispatch_once_t once;
+    dispatch_once(&once, ^{ d = [[NSUserDefaults alloc] initWithSuiteName:@"com.goldenappleguy.mixer.outputvolume"]; });
+    return d;
+}
+static float msSpeakerVolume(void) {
+    id v = [msOutputVolumeDefaults() objectForKey:@"speakerVolume"];
+    return [v isKindOfClass:NSNumber.class] ? [v floatValue] : 1.0f;
+}
+static void msSetSpeakerVolume(float v) {
+    v = fminf(fmaxf(v, 0), 1);
+    [msOutputVolumeDefaults() setFloat:v forKey:@"speakerVolume"];
+    static int tok;
+    if (!tok && notify_register_check(MSSPKVOL, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
+    notify_set_state(tok, (uint64_t)lroundf(v * 1000) + 1);
+    notify_post(MSSPKVOL);
+    notify_post(MSOVCHANGED); // the Output Volume modules follow
+}
+static float msRouteVolume(void) {
+    id c = msVolumeController();
+    SEL s = NSSelectorFromString(@"volumeValue");
+    return [c respondsToSelector:s] ? ((float (*)(id, SEL))objc_msgSend)(c, s) : AVAudioSession.sharedInstance.outputVolume;
+}
+static void msSetRouteVolume(float v) {
+    id c = msVolumeController();
+    SEL s = NSSelectorFromString(@"setVolumeValue:");
+    if ([c respondsToSelector:s]) ((void (*)(id, SEL, float))objc_msgSend)(c, s, fminf(fmaxf(v, 0), 1));
+}
+// media volume only (not a call or the ringer), with the phone's output somewhere other than the speaker
+static BOOL msTwoOutputs(void) {
+    // the speaker counts whether or not anything plays there yet: its level is kept for when something does
+    if (!msMultiOutput() || msRouteIsBuiltIn()) return NO;
+    Class k = NSClassFromString(@"AVSystemController");
+    id c = [k respondsToSelector:NSSelectorFromString(@"sharedAVSystemController")] ? ((id (*)(id, SEL))objc_msgSend)(k, NSSelectorFromString(@"sharedAVSystemController")) : nil;
+    SEL g = NSSelectorFromString(@"getActiveCategoryVolume:andName:");
+    if (![c respondsToSelector:g]) return NO;
+    float v = 0; NSString *name = nil;
+    ((BOOL (*)(id, SEL, float *, NSString **))objc_msgSend)(c, g, &v, &name);
+    return [name isEqualToString:@"Audio/Video"];
+}
+
+// the display: a panel under the status bar, one row per output (symbol + slider), gone 2 s after the last change.
+// Its window only takes touches on the panel; the sliders can be dragged.
+@interface MSVolumeWindow : UIWindow
+@end
+@implementation MSVolumeWindow
+- (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
+    UIView *v = [super hitTest:p withEvent:e];
+    return v == self || v == self.rootViewController.view ? nil : v;
+}
+// never the key window: SpringBoard's volume button recognizers follow the key window
+- (BOOL)canBecomeKeyWindow { return NO; }
+- (BOOL)_canBecomeKeyWindow { return NO; }
+- (BOOL)_canAffectStatusBarAppearance { return NO; }
+- (void)makeKeyWindow {}
+@end
+static __weak id msVolumeControlInstance; // SpringBoard's SBVolumeControl, seen on the first press
+// During a run of presses the route's level is counted on from the last target: iOS applies each step a moment later,
+// so reading it per press often gave the level before the previous step and the pill stepped back and forth. It is
+// read for real once the presses stop. Dragging the pill sets it too.
+static float msPressRouteTarget;
+static CFTimeInterval msLastPressAt;
+static NSUInteger msPressRun;
+@interface MSVolumeHUD : NSObject
++ (instancetype)shared;
+- (void)showRoute:(float)route speaker:(float)speaker;
+- (void)hideNow;
+- (BOOL)isShowing;
+- (void)layoutPills;
+@end
+// the display's root: shown on the lock screen too (UIKit hides a controller's views there unless it says YES)
+@interface MSVolumeRootController : UIViewController
+@end
+@implementation MSVolumeRootController
+- (BOOL)_canShowWhileLocked { return YES; }
+// sized (first shown) or turned: the pills go where iOS puts its own for this shape
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [[MSVolumeHUD shared] layoutPills];
+}
+@end
+static float msControlValue(UIControl *c) { return [c respondsToSelector:@selector(value)] ? ((float (*)(id, SEL))objc_msgSend)(c, @selector(value)) : 0; }
+static void msControlSetNow(UIControl *c, float v) {
+    SEL sa = @selector(setValue:animated:);
+    if ([c respondsToSelector:sa]) ((void (*)(id, SEL, float, BOOL))objc_msgSend)(c, sa, v, NO);
+    else if ([c respondsToSelector:@selector(setValue:)]) ((void (*)(id, SEL, float))objc_msgSend)(c, @selector(setValue:), v);
+}
+// Moves a slider toward a level with a critically damped spring, one step per screen refresh (settles in about
+// 0.25 s). A new target bends the motion already under way, so quick presses glide instead of restarting, and the
+// same target again changes nothing. The slider's own animated setter runs Control Center's slow spring (the pills
+// trailed the presses), and its fill ignores UIView animations.
+@interface MSSliderEaser : NSObject
++ (void)ease:(UIControl *)c to:(float)v;
+@end
+@implementation MSSliderEaser {
+    CADisplayLink *_link;
+    CFTimeInterval _last;
+    NSMapTable<UIControl *, NSMutableArray<NSNumber *> *> *_runs; // control -> [position, velocity, target]
+}
++ (instancetype)shared { static MSSliderEaser *e; static dispatch_once_t once; dispatch_once(&once, ^{ e = [MSSliderEaser new]; }); return e; }
++ (void)ease:(UIControl *)c to:(float)v { [[self shared] ease:c to:v]; }
+- (void)ease:(UIControl *)c to:(float)v {
+    if (!c) return;
+    if (!_runs) _runs = [NSMapTable weakToStrongObjectsMapTable];
+    NSMutableArray<NSNumber *> *r = [_runs objectForKey:c];
+    if (r) { r[2] = @(v); }
+    else {
+        float from = msControlValue(c);
+        if (fabsf(from - v) < 0.001f) return;
+        [_runs setObject:[@[@(from), @0.0, @(v)] mutableCopy] forKey:c];
+    }
+    if (!_link) {
+        _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
+        [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
+        _link.paused = YES;
+    }
+    if (_link.paused) { _last = CACurrentMediaTime(); _link.paused = NO; }
+}
+- (void)tick:(CADisplayLink *)link {
+    CFTimeInterval now = CACurrentMediaTime();
+    double dt = MIN(MAX(now - _last, 0.001), 1.0 / 30); // a dropped frame doesn't jump
+    _last = now;
+    const double w = 24; // spring frequency: critically damped, settles in about 0.25 s
+    NSMutableArray *done = [NSMutableArray array];
+    for (UIControl *c in _runs) {
+        NSMutableArray<NSNumber *> *r = [_runs objectForKey:c];
+        double x = r[0].doubleValue, vel = r[1].doubleValue, target = r[2].doubleValue;
+        double acc = w * w * (target - x) - 2 * w * vel;
+        vel += acc * dt;
+        x += vel * dt;
+        if (fabs(target - x) < 0.001 && fabs(vel) < 0.01) { x = target; [done addObject:c]; }
+        r[0] = @(x); r[1] = @(vel);
+        if (!c.isTracking) msControlSetNow(c, (float)x);
+        else [done addObject:c]; // a finger has it
+    }
+    for (UIControl *c in done) [_runs removeObjectForKey:c];
+    if (!_runs.count) link.paused = YES;
+}
+@end
+static void msControlSetValue(UIControl *c, float v, BOOL animated) {
+    if (animated) [MSSliderEaser ease:c to:v];
+    else msControlSetNow(c, v);
+}
+@implementation MSVolumeHUD {
+    MSVolumeWindow *_window;
+    id _stockHidden; // SpringBoard's own "volume HUD hidden" assertion, held while ours shows
+    UIView *_panel;  // what fades in and out: the two pills, or the fallback panel
+    UIControl *_route, *_speaker;
+    UIImageView *_routeIcon; // fallback panel only
+    NSString *_routeGlyph;
+    NSTimer *_hide;
+    id _pillSettings; // SpringBoard's SBElasticHUDSettings, when the pills are SpringBoard's
+    BOOL _pillsWide;
+}
++ (instancetype)shared { static MSVolumeHUD *h; static dispatch_once_t once; dispatch_once(&once, ^{ h = [MSVolumeHUD new]; }); return h; }
+- (void)watch:(UIControl *)c action:(SEL)action {
+    [c addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    [c addTarget:self action:@selector(touched) forControlEvents:UIControlEventTouchDown];
+    [c addTarget:self action:@selector(released) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+}
+// SpringBoard's own volume pill (SBElasticSliderView, iOS 16+) at SpringBoard's own size and place: by the volume
+// buttons on the left edge. Two of them side by side, the phone's output then the iPhone Speaker.
+- (double)setting:(NSString *)key from:(id)settings {
+    id v = nil;
+    @try { v = [settings valueForKey:key]; } @catch (NSException *e) {}
+    return [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 0;
+}
+- (BOOL)buildPillsIn:(UIView *)root {
+    Class pill = NSClassFromString(@"SBElasticSliderView"), domain = NSClassFromString(@"SBElasticHUDDomain");
+    id settings = [domain respondsToSelector:@selector(rootSettings)] ? ((id (*)(id, SEL))objc_msgSend)(domain, @selector(rootSettings)) : nil;
+    if (!pill || !settings) return NO;
+    // state 1 is the full pill iOS shows when touched (iOS 17: 47 x 148), with its glyph and draggable; state 2 is the
+    // thin bar shown during presses (7 x 134), too thin for two outputs' glyphs
+    double w = [self setting:@"portraitState1Width" from:settings], h = [self setting:@"portraitState1Height" from:settings];
+    double cy = [self setting:@"volumeButtonsCenterY" from:settings];
+    mslog(@"VOLUME pills: portrait %.0fx%.0f landscape %.0fx%.0f, x %.0f, top %.0f, centre y %.0f, corner %.2f / %.2f",
+          w, h, [self setting:@"landscapeState1Width" from:settings], [self setting:@"landscapeState1Height" from:settings],
+          [self setting:@"onscreenLeadingMargin" from:settings], [self setting:@"onscreenTopMargin" from:settings], cy,
+          [self setting:@"portraitCornerRadiusFraction" from:settings], [self setting:@"landscapeCornerRadiusFraction" from:settings]);
+    if (w < 10 || h < 40 || cy < h / 2) return NO;
+    _pillSettings = settings;
+    _panel = [[UIView alloc] initWithFrame:CGRectZero];
+    [root addSubview:_panel];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
+    for (int i = 0; i < 2; i++) {
+        UIControl *s = [[pill alloc] initWithFrame:CGRectMake(0, 0, w, h)];
+        if (i == 1 && [s respondsToSelector:@selector(setGlyphImage:)])
+            ((void (*)(id, SEL, id))objc_msgSend)(s, @selector(setGlyphImage:), [[UIImage systemImageNamed:@"iphone.gen3" withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]);
+        [_panel addSubview:s];
+        if (i == 0) _route = s; else _speaker = s;
+    }
+    [self layoutPills];
+    return YES;
+}
+// Where iOS puts its own pill: upright by the volume buttons in portrait; lying along the top edge, centred, when the
+// screen is wider than tall (a turned Home Screen, iPad). Mixer's two sit side by side, or one above the other.
+- (void)layoutPills {
+    id st = _pillSettings;
+    UIView *root = _panel.superview;
+    if (!st || !root) return;
+    CGSize b = root.bounds.size;
+    if (b.width < 1 || b.height < 1) return; // not sized yet: laid out again once it is
+    BOOL wide = b.width > b.height;
+    if (wide == _pillsWide && !CGRectIsEmpty(_panel.frame)) return;
+    _pillsWide = wide;
+    double w, h, frac;
+    if (!wide) {
+        w = [self setting:@"portraitState1Width" from:st]; h = [self setting:@"portraitState1Height" from:st];
+        frac = [self setting:@"portraitCornerRadiusFraction" from:st];
+        double x = [self setting:@"onscreenLeadingMargin" from:st], cy = [self setting:@"volumeButtonsCenterY" from:st];
+        _panel.frame = CGRectMake(x, cy - h / 2, w * 2 + 10, h);
+    } else {
+        w = [self setting:@"landscapeState1Width" from:st]; h = [self setting:@"landscapeState1Height" from:st];
+        frac = [self setting:@"landscapeCornerRadiusFraction" from:st];
+        if (w < 40 || h < 10) { w = [self setting:@"portraitState1Height" from:st]; h = [self setting:@"portraitState1Width" from:st]; }
+        if (w < h) { double t = w; w = h; h = t; } // lying down
+        double top = MAX([self setting:@"onscreenTopMargin" from:st], root.safeAreaInsets.top);
+        _panel.frame = CGRectMake((b.width - w) / 2, top, w, h * 2 + 10);
+    }
+    NSArray *pills = @[_route, _speaker];
+    for (NSUInteger i = 0; i < pills.count; i++) {
+        UIControl *s = pills[i];
+        s.frame = wide ? CGRectMake(0, i * (h + 10), w, h) : CGRectMake(i * (w + 10), 0, w, h);
+        if ([s respondsToSelector:@selector(setAxis:)]) ((void (*)(id, SEL, long long))objc_msgSend)(s, @selector(setAxis:), wide ? 1 : 2);
+        if ([s respondsToSelector:@selector(setContinuousSliderCornerRadius:)] && frac > 0)
+            ((void (*)(id, SEL, double))objc_msgSend)(s, @selector(setContinuousSliderCornerRadius:), MIN(w, h) * frac);
+    }
+}
+- (void)buildPanelIn:(UIView *)root {
+    UIVisualEffectView *panel = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    panel.layer.cornerRadius = 24;
+    panel.layer.cornerCurve = kCACornerCurveContinuous;
+    panel.clipsToBounds = YES;
+    panel.translatesAutoresizingMaskIntoConstraints = NO;
+    [root addSubview:panel];
+    _panel = panel;
+    UISlider *(^slider)(void) = ^UISlider *{
+        UISlider *s = [UISlider new];
+        s.minimumTrackTintColor = UIColor.whiteColor;
+        s.maximumTrackTintColor = [UIColor colorWithWhite:1 alpha:0.25];
+        s.thumbTintColor = UIColor.whiteColor;
+        return s;
+    };
+    UIStackView *(^row)(UIImageView *, UIView *) = ^UIStackView *(UIImageView *icon, UIView *s) {
+        icon.tintColor = UIColor.whiteColor;
+        icon.contentMode = UIViewContentModeScaleAspectFit;
+        icon.preferredSymbolConfiguration = [UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold];
+        [icon.widthAnchor constraintEqualToConstant:28].active = YES;
+        UIStackView *r = [[UIStackView alloc] initWithArrangedSubviews:@[icon, s]];
+        r.spacing = 12;
+        r.alignment = UIStackViewAlignmentCenter;
+        return r;
+    };
+    _route = slider();
+    _speaker = slider();
+    _routeIcon = [UIImageView new];
+    UIStackView *rows = [[UIStackView alloc] initWithArrangedSubviews:@[row(_routeIcon, _route), row([[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"iphone.gen3"]], _speaker)]];
+    rows.axis = UILayoutConstraintAxisVertical;
+    rows.spacing = 10;
+    rows.translatesAutoresizingMaskIntoConstraints = NO;
+    [panel.contentView addSubview:rows];
+    [NSLayoutConstraint activateConstraints:@[
+        [panel.topAnchor constraintEqualToAnchor:root.safeAreaLayoutGuide.topAnchor constant:8],
+        [panel.centerXAnchor constraintEqualToAnchor:root.centerXAnchor],
+        [panel.widthAnchor constraintEqualToConstant:MIN(UIScreen.mainScreen.bounds.size.width - 32, 340)],
+        [rows.topAnchor constraintEqualToAnchor:panel.contentView.topAnchor constant:14],
+        [rows.bottomAnchor constraintEqualToAnchor:panel.contentView.bottomAnchor constant:-14],
+        [rows.leadingAnchor constraintEqualToAnchor:panel.contentView.leadingAnchor constant:16],
+        [rows.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
+    ]];
+}
+- (void)build {
+    // the phone's own screen: a CarPlay scene is a window scene too, and can be the active one in a car
+    UIWindowScene *scene = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:UIWindowScene.class] || ((UIWindowScene *)sc).screen != UIScreen.mainScreen) continue;
+        if (!scene || sc.activationState == UISceneActivationStateForegroundActive) scene = (UIWindowScene *)sc;
+    }
+    _window = scene ? [[MSVolumeWindow alloc] initWithWindowScene:scene] : [[MSVolumeWindow alloc] initWithFrame:UIScreen.mainScreen.bounds];
+    _window.windowLevel = UIWindowLevelAlert + 10;
+    _window.backgroundColor = UIColor.clearColor;
+    MSVolumeRootController *vc = [MSVolumeRootController new];
+    vc.view.backgroundColor = UIColor.clearColor;
+    _window.rootViewController = vc;
+    BOOL pills = NO;
+    @try { pills = [self buildPillsIn:vc.view]; } @catch (NSException *e) { mslog(@"VOLUME pills failed: %@", e.reason); pills = NO; }
+    if (!pills) { [_panel removeFromSuperview]; _route = _speaker = nil; [self buildPanelIn:vc.view]; }
+    [self watch:_route action:@selector(routeMoved)];
+    [self watch:_speaker action:@selector(speakerMoved)];
+    _route.accessibilityLabel = @"Phone Output Volume";
+    _speaker.accessibilityLabel = @"iPhone Speaker Volume";
+}
+- (void)showRoute:(float)route speaker:(float)speaker {
+    if (_window && (!_window.windowScene || _window.windowScene.screen != UIScreen.mainScreen)) { // its scene went away
+        [_hide invalidate];
+        _window.hidden = YES;
+        _window = nil; _panel = nil; _route = _speaker = nil; _routeIcon = nil; _routeGlyph = nil; _pillSettings = nil;
+    }
+    if (!_window) [self build];
+    [self layoutPills];
+    NSString *glyph = msRouteSymbol();
+    if (![glyph isEqualToString:_routeGlyph]) {
+        _routeGlyph = glyph;
+        UIImage *img = [UIImage systemImageNamed:glyph withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]] ?: [UIImage systemImageNamed:@"headphones"];
+        if (_routeIcon) _routeIcon.image = img;
+        else if ([_route respondsToSelector:@selector(setGlyphImage:)]) ((void (*)(id, SEL, id))objc_msgSend)(_route, @selector(setGlyphImage:), [img imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]);
+    }
+    if (!_route.isTracking) msControlSetValue(_route, route, !_window.hidden);
+    if (!_speaker.isTracking) msControlSetValue(_speaker, speaker, !_window.hidden);
+    if (!_stockHidden) {
+        id vc = [NSClassFromString(@"SBVolumeControl") respondsToSelector:NSSelectorFromString(@"sharedInstance")] ? ((id (*)(id, SEL))objc_msgSend)(NSClassFromString(@"SBVolumeControl"), NSSelectorFromString(@"sharedInstance")) : nil;
+        if (!vc) vc = msVolumeControlInstance;
+        SEL acq = NSSelectorFromString(@"acquireVolumeHUDHiddenAssertionForReason:");
+        if ([vc respondsToSelector:acq]) _stockHidden = ((id (*)(id, SEL, id))objc_msgSend)(vc, acq, @"Mixer");
+        SEL hideNow = NSSelectorFromString(@"hideVolumeHUDIfVisible");
+        if ([vc respondsToSelector:hideNow]) ((void (*)(id, SEL))objc_msgSend)(vc, hideNow);
+    }
+    if (_window.hidden || _panel.alpha < 1) {
+        _window.hidden = NO;
+        [_window layoutIfNeeded]; // sizes the root on first show, so the pills are placed for this shape before they fade in
+        [UIView animateWithDuration:0.2 animations:^{ self->_panel.alpha = 1; }];
+    }
+    [self armHide];
+}
+- (BOOL)isShowing { return _window && !_window.hidden && _panel.alpha > 0; }
+- (void)armHide {
+    [_hide invalidate];
+    _hide = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(hide) userInfo:nil repeats:NO];
+}
+- (void)hide {
+    if (_route.isTracking || _speaker.isTracking) { [self armHide]; return; }
+    [UIView animateWithDuration:0.25 animations:^{ self->_panel.alpha = 0; } completion:^(BOOL done) {
+        if (self->_panel.alpha != 0) return;
+        self->_window.hidden = YES;
+        SEL inv = NSSelectorFromString(@"invalidate");
+        if ([self->_stockHidden respondsToSelector:inv]) ((void (*)(id, SEL))objc_msgSend)(self->_stockHidden, inv);
+        self->_stockHidden = nil;
+    }];
+}
+- (void)hideNow {
+    if (!_window || _window.hidden) return;
+    [_hide invalidate];
+    [_panel.layer removeAllAnimations];
+    _panel.alpha = 0;
+    _window.hidden = YES;
+    SEL inv = NSSelectorFromString(@"invalidate");
+    if ([_stockHidden respondsToSelector:inv]) ((void (*)(id, SEL))objc_msgSend)(_stockHidden, inv);
+    _stockHidden = nil;
+}
+- (void)touched { [_hide invalidate]; }
+- (void)released { [self armHide]; }
+- (void)routeMoved {
+    msPressRouteTarget = msControlValue(_route);
+    msSetRouteVolume(msPressRouteTarget);
+}
+- (void)speakerMoved { msSetSpeakerVolume(msControlValue(_speaker)); }
+@end
+
+static void (*msOrigChangeVolume)(id, SEL, float);
+// Settings > Volume Buttons > Change All Outputs (on by default)
+static BOOL msVolumeButtonsAll(void) { return msPrefNumber(@"VolumeButtonsAll", 1, 0, 1) != 0; }
+static void msChangeVolume(id self, SEL _cmd, float delta) {
+    msVolumeControlInstance = self;
+    if (!msVolumeButtonsAll() || !msTwoOutputs()) {
+        msPressRun++; // a pending re-check from an earlier press doesn't bring Mixer's display back
+        [[MSVolumeHUD shared] hideNow]; // iOS's own display shows for this press: let it (Mixer's holds it hidden)
+        msOrigChangeVolume(self, _cmd, delta);
+        return;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    float base = now - msLastPressAt < 1.0 ? msPressRouteTarget : msRouteVolume();
+    msLastPressAt = now;
+    msOrigChangeVolume(self, _cmd, delta); // the phone's output, as iOS does it (its display stays hidden: see MSVolumeHUD)
+    msPressRouteTarget = fminf(fmaxf(base + delta, 0), 1);
+    float speaker = fminf(fmaxf(msSpeakerVolume() + delta, 0), 1);
+    msSetSpeakerVolume(speaker);
+    [[MSVolumeHUD shared] showRoute:msPressRouteTarget speaker:speaker];
+    NSUInteger run = ++msPressRun;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        // still pressing, or Mixer's display is gone (faded, or the phone is back to one output): nothing to correct
+        if (run != msPressRun || ![[MSVolumeHUD shared] isShowing] || !msTwoOutputs()) return;
+        msPressRouteTarget = msRouteVolume();
+        [[MSVolumeHUD shared] showRoute:msPressRouteTarget speaker:msSpeakerVolume()];
+    });
+}
+static void msInstallVolumeButtonHooks(void) {
+    static BOOL done;
+    if (done || NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17) return;
+    typedef void (*MSHookMessageEx_t)(Class, SEL, IMP, IMP *);
+    MSHookMessageEx_t hook = (MSHookMessageEx_t)dlsym(RTLD_DEFAULT, "MSHookMessageEx");
+    Class k = NSClassFromString(@"SBVolumeControl");
+    SEL change = NSSelectorFromString(@"changeVolumeByDelta:");
+    if (!hook || !k || !class_getInstanceMethod(k, change) || !class_getInstanceMethod(k, NSSelectorFromString(@"acquireVolumeHUDHiddenAssertionForReason:"))) { mslog(@"VOLUME buttons: SBVolumeControl methods missing, not hooked"); return; }
+    done = YES;
+    hook(k, change, (IMP)msChangeVolume, (IMP *)&msOrigChangeVolume);
+}
 // ---- audio self-heal. Mixer's audio part loads when the audio daemon starts. If the daemon restarted while tweaks were
 // off (safe mode), it runs without it until it restarts again: no mixing, no per-app volume. The audio part publishes
 // its daemon's pid. Safe mode ends with a respring, so SpringBoard looks right after it starts (a few times in the first
@@ -2086,6 +2490,68 @@ static NSString *msRouteName(void) {
     if (msRouteIsBuiltIn()) return @"iPhone";
     return msRouteLabel() ?: msRoutePort().portName ?: @"Headphones";
 }
+// ---- the phone's output's battery levels (iOS 17+): MediaControls' route controller, as iOS's own picker shows them.
+// Published for the apps' output cards (MXBattery.h). Main thread.
+static uint64_t msBatteryState;
+static id msOutputRouteController;
+static uint64_t msReadBattery(void) {
+    id rc = msOutputRouteController;
+    SEL sr = NSSelectorFromString(@"systemOutputDeviceRoute"), sb = NSSelectorFromString(@"batteryLevel");
+    id route = [rc respondsToSelector:sr] ? ((id (*)(id, SEL))objc_msgSend)(rc, sr) : nil;
+    id b = [route respondsToSelector:sb] ? ((id (*)(id, SEL))objc_msgSend)(route, sb) : nil;
+    if (!b) return 0;
+    // levels come as fractions (0.8) or percentages (80): fractions only when none is above 1, so a 1% level isn't 100%
+    NSMutableArray *vals = [NSMutableArray array];
+    BOOL fractions = YES;
+    for (NSString *k in @[@"leftPercentage", @"rightPercentage", @"casePercentage", @"singlePercentage"]) {
+        SEL s = NSSelectorFromString(k);
+        id n = [b respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(b, s) : nil;
+        if (![n isKindOfClass:NSNumber.class]) n = @0;
+        if ([n doubleValue] > 1.0) fractions = NO;
+        [vals addObject:n];
+    }
+    uint64_t state = 0; int shift = 0;
+    for (NSNumber *n in vals) {
+        double v = n.doubleValue * (fractions ? 100 : 1);
+        if (v > 0) state |= (uint64_t)(MIN(lround(v), 100) + 1) << shift;
+        shift += 8;
+    }
+    return state;
+}
+static void msPublishBattery(void) {
+    uint64_t s = msReadBattery();
+    if (s == msBatteryState) return;
+    msBatteryState = s;
+    static int tok = -1;
+    if (tok == -1 && notify_register_check(MXBATTERYNOTE, &tok) != NOTIFY_STATUS_OK) tok = -1;
+    if (tok != -1) notify_set_state(tok, s);
+    notify_post(MXBATTERYNOTE);
+    mslog(@"route battery: %@", mxBatteryText(s) ?: @"none");
+}
+@interface MSBatteryWatch : NSObject
+@end
+@implementation MSBatteryWatch
+- (void)systemOutputDeviceRouteControllerDidUpdateOutputDevices:(id)c { dispatch_async(dispatch_get_main_queue(), ^{ msPublishBattery(); }); }
+- (void)systemOutputDeviceRouteControllerDidUpdateOutputDeviceProperties:(id)c { dispatch_async(dispatch_get_main_queue(), ^{ msPublishBattery(); }); }
+@end
+static void msStartBatteryWatch(void) {
+    if (msOutputRouteController || NSProcessInfo.processInfo.operatingSystemVersion.majorVersion < 17) return;
+    dlopen("/System/Library/PrivateFrameworks/MediaControls.framework/MediaControls", RTLD_LAZY);
+    Class k = NSClassFromString(@"MRUSystemOutputDeviceRouteController");
+    if (!k) return;
+    @try {
+        msOutputRouteController = [k new];
+        static MSBatteryWatch *watch; watch = [MSBatteryWatch new];
+        SEL add = NSSelectorFromString(@"addObserver:");
+        if ([msOutputRouteController respondsToSelector:add]) ((void (*)(id, SEL, id))objc_msgSend)(msOutputRouteController, add, watch);
+    } @catch (NSException *e) { msOutputRouteController = nil; return; }
+    msPublishBattery();
+}
+// "AirPods Pro" menus: the battery levels after "Phone Output"
+static NSString *msPhoneOutputSubtitle(void) {
+    NSString *b = mxBatteryText(msBatteryState);
+    return b ? [@"Phone Output  ·  " stringByAppendingString:b] : @"Phone Output";
+}
 static NSString *msRouteSymbol(void) {
     if (msRouteIsAirPlay()) {
         NSString *l = msRouteLabel().lowercaseString;
@@ -2219,7 +2685,7 @@ static UIButton *msFindButton(UIView *v) {
     NSMutableArray *items = [NSMutableArray array];
     UIAction *route = [UIAction actionWithTitle:msRouteName() image:[UIImage systemImageNamed:msRouteSymbol()] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, nil); }];
     route.state = speaker && !builtIn ? UIMenuElementStateOff : UIMenuElementStateOn;
-    if (@available(iOS 15.0, *)) route.subtitle = @"Phone Output";
+    if (@available(iOS 15.0, *)) route.subtitle = msPhoneOutputSubtitle();
     [items addObject:route];
     if (!builtIn) {
         UIAction *spk = [UIAction actionWithTitle:@"iPhone Speaker" image:[UIImage systemImageNamed:@"iphone.gen3"] identifier:nil handler:^(UIAction *a) { msSetAppOutput(app, @"speaker"); }];
@@ -2299,6 +2765,32 @@ static void msOpenApp(NSString *b) {
             if ([w respondsToSelector:open]) ((BOOL (*)(id, SEL, NSString *))objc_msgSend)(w, open, b);
         }
     } @catch (NSException *e) { mslog(@"open %@ exception %@", b, e.name); }
+}
+
+// A tap that opens an app while the phone is locked goes through the tapped module's own Control Center context
+// (openApplication:completionHandler:, what Apple's app modules use): it asks for Face ID or the passcode and opens
+// the app after. Mixer's plain open started the app behind the lock screen, and SBSRequestPasscodeUnlockAlertUI
+// called from inside SpringBoard returned at once without asking.
+static BOOL msUILocked(void) {
+    id m = [objc_getClass("SBLockScreenManager") respondsToSelector:@selector(sharedInstance)] ? [objc_getClass("SBLockScreenManager") performSelector:@selector(sharedInstance)] : nil;
+    return [m respondsToSelector:@selector(isUILocked)] && ((BOOL (*)(id, SEL))objc_msgSend)(m, @selector(isUILocked));
+}
+static id msModuleContextFor(UIView *view) {
+    for (UIResponder *r = view; r; r = r.nextResponder) {
+        if (![r respondsToSelector:@selector(contentModuleContext)]) continue;
+        id ctx = ((id (*)(id, SEL))objc_msgSend)(r, @selector(contentModuleContext));
+        if ([ctx respondsToSelector:@selector(openApplication:completionHandler:)]) return ctx;
+    }
+    return nil;
+}
+static void msOpenAppByUser(NSString *b, UIView *from) {
+    if (!b.length) return;
+    id ctx = msUILocked() ? msModuleContextFor(from) : nil;
+    if (!ctx) { msOpenApp(b); return; }
+    mslog(@"open %@: locked, opening through Control Center", b);
+    ((void (*)(id, SEL, NSString *, id))objc_msgSend)(ctx, @selector(openApplication:completionHandler:), b, ^(id result) {
+        mslog(@"open %@: Control Center finished (%p)", b, result);
+    });
 }
 
 @class MSMediaBridge;
@@ -3314,7 +3806,7 @@ static NSString *msTimeText(double t) {
     NSString *b = [gr.view.accessibilityIdentifier substringFromIndex:5];
     if (!b.length) return;
     mslog(@"MIXER open %@", b);
-    msOpenApp(b);
+    msOpenAppByUser(b, gr.view);
 }
 
 - (void)updateRowState {
@@ -3483,7 +3975,7 @@ static NSMutableDictionary *pendingVols; // displayID -> {@"v", @"at"}: our own 
     if ([app isEqualToString:@"com.apple.SafariViewService"]) { mslog(@"MIXER web play: in-app browser, nothing to open"); return; }
     mslog(@"MIXER web play: page can't take commands, opening %@", app);
     if (pendingPlay) [pendingPlay removeObjectForKey:@"com.apple.WebKit.GPU"];
-    msOpenApp(app);
+    msOpenAppByUser(app, self);
 }
 - (void)webToggleOverride:(NSString *)d pid:(int)webPid host:(NSString *)host {
     msMarkPress();
@@ -3621,12 +4113,13 @@ static NSString *msAppName(NSString *bundle) {
         return known ? (on ? 1 : 0) : -1;
     } @catch (NSException *e) { return -1; }
 }
-+ (void)openApp:(NSString *)bundleID {
++ (void)openApp:(NSString *)bundleID { [self openApp:bundleID from:nil]; }
++ (void)openApp:(NSString *)bundleID from:(UIView *)view {
     // a web page's "app" is Safari's GPU process: open Safari instead
     NSString *b = [bundleID isEqualToString:@"__stock"] ? stockOwnerBundle : bundleID;
     if ([b isEqualToString:@"com.apple.WebKit.GPU"]) b = @"com.apple.mobilesafari"; // after __stock: its owner can be the WebKit process
     mslog(@"PLAYER open %@", b);
-    msOpenApp(b);
+    msOpenAppByUser(b, view);
 }
 // One dictionary per app page: bundleID, name, title, artist, playing (@YES/@NO), artwork (NSData, may be missing).
 + (NSArray<NSDictionary *> *)pages {
@@ -4328,6 +4821,38 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         NSString *note = want > top + 0.001 ? (msVolumeBoost() ? [NSString stringWithFormat:@" (limited to max %ld%%)", lround(top * 100)] : @" (volume boost is off: limited to 100%)") : @"";
         OK(([NSString stringWithFormat:@"%@: %@%@", msNameOf(b), v < 0.001 ? @"Muted" : msPercent(v), note]));
     }
+    // Settings > App Audio (prefs): each app's saved output and volume, set before it plays. Bundle IDs only.
+    //   appaudio                                  "top <max volume> outputs <0|1>", then "<app> <volume> <phone|speaker>" per app set
+    //   appaudio <app> volume <0-2> | output <phone|speaker>
+    if ([verb isEqualToString:@"appaudio"]) {
+        if (!rest.count) {
+            NSDictionary *vols = msVolumes(), *outs = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] ?: @{};
+            NSMutableSet *apps = [NSMutableSet setWithArray:vols.allKeys];
+            [apps addObjectsFromArray:outs.allKeys];
+            NSMutableArray *lines = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"top %.2f outputs %d", msVolumeTop(), msMultiOutput()]];
+            for (NSString *app in apps) {
+                if (![app isKindOfClass:NSString.class] || ![app containsString:@"."] || [app containsString:@" "]) continue;
+                id v = vols[app];
+                BOOL spk = [outs[app] isEqual:@"speaker"];
+                [lines addObject:[NSString stringWithFormat:@"%@ %.2f %@", app, [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 1.0, spk ? @"speaker" : @"phone"]];
+            }
+            OK([lines componentsJoinedByString:@"\n"]);
+        }
+        if (rest.count != 3) FAIL(@"usage: appaudio [<app> volume <0-2> | <app> output <phone|speaker>]");
+        NSString *app = rest[0], *what = [rest[1] lowercaseString], *val = [rest[2] lowercaseString];
+        if ([what isEqualToString:@"volume"]) {
+            double v = MAX(0, MIN(msVolumeTop(), round(val.doubleValue * 100) / 100));
+            mixerWriteVolumeKeys(@[app], (float)v);
+            if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
+            OK(([NSString stringWithFormat:@"%@ %.2f", app, v]));
+        }
+        if ([what isEqualToString:@"output"]) {
+            if (!msMultiOutput()) FAIL(@"Per-app output needs iOS 17");
+            msSetAppOutput(app, [val isEqualToString:@"speaker"] ? @"speaker" : nil);
+            OK(([NSString stringWithFormat:@"%@ %@", app, val]));
+        }
+        FAIL(@"usage: appaudio [<app> volume <0-2> | <app> output <phone|speaker>]");
+    }
     FAIL(usage);
     #undef FAIL
     #undef OK
@@ -4523,6 +5048,8 @@ static void resolveMediaRemote(void) {
         if (strcmp(getprogname(), "SpringBoard") != 0) return;
 #endif
         mkdir(STATEDIR, 0777);
+        // the volume buttons from the start: in the 10 s startup step below, iOS's own display showed after a respring
+        msInstallVolumeButtonHooks();
 #if TARGET_OS_SIMULATOR
         // simulator-only test triggers (notifyutil -p ...): open/close Control Center, log state
         int simCCToken, simCloseToken, simDumpToken;
@@ -4639,6 +5166,8 @@ static void resolveMediaRemote(void) {
             msWriteBoostPlist();
             msRestoreSpeakerVolume();
             msPublishSpeakerApps();
+            msStartBatteryWatch();
+            msInstallVolumeButtonHooks(); // again, in case SpringBoard's volume class wasn't there at load (no-op once hooked)
             msStartAudioHealth();
             // YTHideProgress's setting changed: the mixer's YouTube row gains or loses its progress bar
             int ythpTok;
