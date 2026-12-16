@@ -26,217 +26,157 @@
 			<key>cell</key>
 			<string>PSGroupCell</string>
 			<key>footerText</key>
-			<string>The player pages and volume mixer are in the Mixer Player module. The output volume modules each set the level of one output. All are added in Control Center settings.</string>
+			<string>Mixer Player and the output volume modules are added in Control Center settings.</string>
 			<key>id</key>
 			<string>ControlCenterGroup</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>openGuide:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>cellClass</key>
+			<string>MSActionLinkCell</string>
+			<key>iconColor</key>
+			<string>systemYellow</string>
 			<key>label</key>
-			<string>Control Center</string>
+			<string>Getting Started</string>
+			<key>symbol</key>
+			<string>sparkles</string>
 		</dict>
 		<dict>
 			<key>action</key>
 			<string>openControlCenter:</string>
 			<key>cell</key>
 			<string>PSButtonCell</string>
+			<key>cellClass</key>
+			<string>MSActionLinkCell</string>
+			<key>iconColor</key>
+			<string>systemGray</string>
 			<key>label</key>
-			<string>Open Control Center Settings</string>
+			<string>Control Center</string>
+			<key>symbol</key>
+			<string>switch.2</string>
 		</dict>
 		<dict>
 			<key>cell</key>
 			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Audio mixing lets a new sound play alongside the one already playing. With Chosen Apps, a sound mixes only when it or the one playing comes from a chosen app. Never Mix apps interrupt and are interrupted as usual, even when chosen. Web Audio sets how sound from websites is treated.</string>
+			<key>label</key>
+			<string>Sound</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>MSRootListController</string>
+			<key>iconColor</key>
+			<string>systemPink</string>
+			<key>isController</key>
+			<true/>
 			<key>label</key>
 			<string>Mixing</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
+			<key>plist</key>
 			<string>Mixing</string>
-			<key>label</key>
-			<string>Enable Audio Mixing</string>
+			<key>symbol</key>
+			<string>music.note.list</string>
 		</dict>
 		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>MixMode</string>
-			<key>label</key>
-			<string>Only Chosen Apps</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>alphabeticIndexingEnabled</key>
-			<true/>
 			<key>cell</key>
 			<string>PSLinkCell</string>
-			<key>cellClass</key>
-			<string>MSCountLinkCell</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>dependsOn</key>
-			<string>MixMode</string>
 			<key>detail</key>
-			<string>MSSelectedFirstListController</string>
+			<string>MSRootListController</string>
+			<key>iconColor</key>
+			<string>systemOrange</string>
 			<key>isController</key>
 			<true/>
-			<key>key</key>
-			<string>MixWhitelist</string>
-			<key>label</key>
-			<string>Chosen Apps</string>
-			<key>sections</key>
-			<array>
-				<dict>
-					<key>sectionType</key>
-					<string>Visible</string>
-				</dict>
-			</array>
-			<key>useSearchBar</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>alphabeticIndexingEnabled</key>
-			<true/>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>cellClass</key>
-			<string>MSCountLinkCell</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>detail</key>
-			<string>MSSelectedFirstListController</string>
-			<key>isController</key>
-			<true/>
-			<key>key</key>
-			<string>MixBlacklist</string>
-			<key>label</key>
-			<string>Never Mix</string>
-			<key>sections</key>
-			<array>
-				<dict>
-					<key>sectionType</key>
-					<string>Visible</string>
-				</dict>
-			</array>
-			<key>useSearchBar</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>key</key>
-			<string>MixWebAudio</string>
-			<key>label</key>
-			<string>Web Audio</string>
-			<key>validTitles</key>
-			<array>
-				<string>Same as App</string>
-				<string>Chosen</string>
-				<string>Never Mix</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>1</integer>
-				<integer>2</integer>
-			</array>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Hidden apps get no player page or mixer row. Their audio still plays.</string>
-			<key>label</key>
-			<string>Hiding</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>alphabeticIndexingEnabled</key>
-			<true/>
-			<key>cell</key>
-			<string>PSLinkCell</string>
-			<key>cellClass</key>
-			<string>MSCountLinkCell</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>detail</key>
-			<string>MSSelectedFirstListController</string>
-			<key>isController</key>
-			<true/>
-			<key>key</key>
-			<string>HiddenApps</string>
-			<key>label</key>
-			<string>Hidden Apps</string>
-			<key>sections</key>
-			<array>
-				<dict>
-					<key>sectionType</key>
-					<string>Visible</string>
-				</dict>
-			</array>
-			<key>useSearchBar</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Always Show keeps an app's mixer row while it is open, so its volume can be set before it plays. App Audio sets an app's volume and output before it plays. Time Remaining shows the time left instead of the length. Mixer Volumes sets the size of that Control Center module: Medium and Large show the mixer there without a tap.</string>
 			<key>label</key>
 			<string>Volume Mixer</string>
+			<key>plist</key>
+			<string>VolumeMixer</string>
+			<key>symbol</key>
+			<string>slider.vertical.3</string>
 		</dict>
 		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>alphabeticIndexingEnabled</key>
-			<true/>
 			<key>cell</key>
 			<string>PSLinkCell</string>
-			<key>cellClass</key>
-			<string>MSCountLinkCell</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
 			<key>detail</key>
-			<string>MSSelectedFirstListController</string>
+			<string>MSRootListController</string>
+			<key>iconColor</key>
+			<string>systemRed</string>
 			<key>isController</key>
 			<true/>
-			<key>key</key>
-			<string>MixerAlwaysApps</string>
 			<key>label</key>
-			<string>Always Show</string>
-			<key>sections</key>
-			<array>
-				<dict>
-					<key>sectionType</key>
-					<string>Visible</string>
-				</dict>
-			</array>
-			<key>useSearchBar</key>
+			<string>Volume Boost</string>
+			<key>plist</key>
+			<string>VolumeBoost</string>
+			<key>symbol</key>
+			<string>speaker.wave.3.fill</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>MSRootListController</string>
+			<key>iconColor</key>
+			<string>systemPurple</string>
+			<key>isController</key>
 			<true/>
+			<key>label</key>
+			<string>Equalizer</string>
+			<key>plist</key>
+			<string>Equalizer</string>
+			<key>symbol</key>
+			<string>waveform</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>label</key>
+			<string>Controls</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>MSRootListController</string>
+			<key>iconColor</key>
+			<string>systemBlue</string>
+			<key>isController</key>
+			<true/>
+			<key>label</key>
+			<string>Volume Buttons</string>
+			<key>minOS</key>
+			<string>17</string>
+			<key>plist</key>
+			<string>VolumeButtons</string>
+			<key>symbol</key>
+			<string>plus.forwardslash.minus</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSLinkCell</string>
+			<key>detail</key>
+			<string>MSRootListController</string>
+			<key>iconColor</key>
+			<string>systemGreen</string>
+			<key>isController</key>
+			<true/>
+			<key>label</key>
+			<string>Solo</string>
+			<key>plist</key>
+			<string>Solo</string>
+			<key>symbol</key>
+			<string>pause.circle.fill</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>App Audio sets each app’s volume and output before it plays. Hidden apps get no player page or mixer row; their audio still plays.</string>
+			<key>id</key>
+			<string>AppsGroup</string>
+			<key>label</key>
+			<string>Apps</string>
 		</dict>
 		<dict>
 			<key>alphabeticIndexingEnabled</key>
@@ -245,6 +185,8 @@
 			<string>PSLinkCell</string>
 			<key>detail</key>
 			<string>MSAppAudioListController</string>
+			<key>iconColor</key>
+			<string>systemIndigo</string>
 			<key>id</key>
 			<string>AppAudio</string>
 			<key>isController</key>
@@ -258,484 +200,10 @@
 					<string>Visible</string>
 				</dict>
 			</array>
+			<key>symbol</key>
+			<string>square.grid.2x2.fill</string>
 			<key>useSearchBar</key>
 			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>MixerTimeRemaining</string>
-			<key>label</key>
-			<string>Time Remaining</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>MixerVolumesSize</string>
-			<key>label</key>
-			<string>Mixer Volumes</string>
-			<key>validTitles</key>
-			<array>
-				<string>Button</string>
-				<string>Medium</string>
-				<string>Large</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>2</integer>
-				<integer>4</integer>
-			</array>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>While the phone plays through headphones or another output, the volume buttons also change the iPhone Speaker and show a slider for each.</string>
-			<key>label</key>
-			<string>Volume Buttons</string>
-			<key>minOS</key>
-			<string>17</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>VolumeButtonsAll</string>
-			<key>label</key>
-			<string>Change All Outputs</string>
-			<key>minOS</key>
-			<string>17</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Lets each app's volume go above 100%, up to the maximum. Alarms, ringtones and calls keep their normal volume. Turning it off puts boosted volumes back to 100%. Boosted sound can be loud, especially in headphones. The limiter keeps boosted sound from distorting and works only while an app is above 100%. Ceiling (default -1 dB) is the highest level it lets through: higher is louder, lower leaves more room for Bluetooth headphones. Release (80 ms) is how fast it recovers after a peak: shorter is louder but can pump. Hold (5 ms) is how long it waits before recovering: longer sounds steadier. Loudness (50%) rounds off peaks before the limiter: higher is louder and fuller, lower is cleaner. Speaker Boost raises the iPhone Speaker output when apps play there while another output is in use. It works without Volume Boost and uses the same limiter. Press and hold a value to type it. With the limiter off, boosted sound can distort.</string>
-			<key>label</key>
-			<string>Volume Boost</string>
-			<key>boost</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>VolumeBoost</string>
-			<key>label</key>
-			<string>Volume Boost</string>
-			<key>boost</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>default</key>
-			<integer>200</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>key</key>
-			<string>MaxBoost</string>
-			<key>label</key>
-			<string>Maximum Boost</string>
-			<key>boost</key>
-			<true/>
-			<key>validTitles</key>
-			<array>
-				<string>150%</string>
-				<string>200%</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>150</integer>
-				<integer>200</integer>
-			</array>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSLinkListCell</string>
-			<key>default</key>
-			<integer>100</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>detail</key>
-			<string>PSListItemsController</string>
-			<key>key</key>
-			<string>SpeakerBoost</string>
-			<key>label</key>
-			<string>Speaker Boost</string>
-			<key>minOS</key>
-			<string>17</string>
-			<key>validTitles</key>
-			<array>
-				<string>Off</string>
-				<string>150%</string>
-				<string>200%</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>100</integer>
-				<integer>150</integer>
-				<integer>200</integer>
-			</array>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>Limiter</string>
-			<key>label</key>
-			<string>Limiter</string>
-			<key>boost</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>key</key>
-			<string>LimiterCeilingDB</string>
-			<key>inlineLabel</key>
-			<string>Ceiling</string>
-			<key>default</key>
-			<real>-1.0</real>
-			<key>min</key>
-			<real>-12.0</real>
-			<key>max</key>
-			<real>0.0</real>
-			<key>isSegmented</key>
-			<true/>
-			<key>segmentCount</key>
-			<integer>24</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string> dB</string>
-			<key>boost</key>
-			<true/>
-			<key>decimals</key>
-			<integer>1</integer>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>key</key>
-			<string>LimiterReleaseMs</string>
-			<key>inlineLabel</key>
-			<string>Release</string>
-			<key>default</key>
-			<integer>80</integer>
-			<key>min</key>
-			<integer>10</integer>
-			<key>max</key>
-			<integer>500</integer>
-			<key>isSegmented</key>
-			<true/>
-			<key>segmentCount</key>
-			<integer>49</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string> ms</string>
-			<key>boost</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>key</key>
-			<string>LimiterHoldMs</string>
-			<key>inlineLabel</key>
-			<string>Hold</string>
-			<key>default</key>
-			<integer>5</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>max</key>
-			<integer>50</integer>
-			<key>isSegmented</key>
-			<true/>
-			<key>segmentCount</key>
-			<integer>50</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string> ms</string>
-			<key>boost</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>key</key>
-			<string>Loudness</string>
-			<key>inlineLabel</key>
-			<string>Loudness</string>
-			<key>default</key>
-			<integer>50</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>max</key>
-			<integer>100</integer>
-			<key>isSegmented</key>
-			<true/>
-			<key>segmentCount</key>
-			<integer>20</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>%</string>
-			<key>boost</key>
-			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>When a new sound starts while another plays, a button offers to pause the others. Auto-Solo pauses them on its own once the ring fills; with Tap to Mix, a tap keeps everything playing. Cooldown keeps it away from an app that played that recently, such as one paused and played again. Auto-Solo Apps pause the others right away, even with the button off. Long press the button to add an app to that list, or swipe it away.</string>
-			<key>label</key>
-			<string>Solo</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>SoloButton</string>
-			<key>label</key>
-			<string>Solo Button</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<false/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>id</key>
-			<string>AutoSolo</string>
-			<key>key</key>
-			<string>AutoSolo</string>
-			<key>label</key>
-			<string>Auto-Solo</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>dependsOn</key>
-			<string>AutoSolo</string>
-			<key>key</key>
-			<string>SoloTapToCancel</string>
-			<key>label</key>
-			<string>Tap to Mix</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>default</key>
-			<integer>3</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>dependsOn</key>
-			<string>AutoSolo</string>
-			<key>inlineLabel</key>
-			<string>Solo After</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>AutoSoloAfter</string>
-			<key>max</key>
-			<integer>10</integer>
-			<key>min</key>
-			<integer>1</integer>
-			<key>segmentCount</key>
-			<integer>9</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>s</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>decimals</key>
-			<integer>1</integer>
-			<key>default</key>
-			<real>0.0</real>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>inlineLabel</key>
-			<string>Show After</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>SoloShowAfter</string>
-			<key>max</key>
-			<real>3.0</real>
-			<key>min</key>
-			<real>0.0</real>
-			<key>segmentCount</key>
-			<integer>30</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>s</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>default</key>
-			<integer>5</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>hiddenBy</key>
-			<string>AutoSolo</string>
-			<key>inlineLabel</key>
-			<string>Hide After</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>SoloHideAfter</string>
-			<key>max</key>
-			<integer>15</integer>
-			<key>min</key>
-			<integer>1</integer>
-			<key>segmentCount</key>
-			<integer>14</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>s</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>default</key>
-			<integer>5</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>inlineLabel</key>
-			<string>Cooldown</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>SoloCooldown</string>
-			<key>max</key>
-			<integer>60</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>segmentCount</key>
-			<integer>60</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>s</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSwitchCell</string>
-			<key>default</key>
-			<true/>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>SoloHaptics</string>
-			<key>label</key>
-			<string>Haptic Feedback</string>
 		</dict>
 		<dict>
 			<key>PostNotification</key>
@@ -750,12 +218,14 @@
 			<string>com.goldenappleguy.mixer</string>
 			<key>detail</key>
 			<string>MSSelectedFirstListController</string>
+			<key>iconColor</key>
+			<string>systemTeal</string>
 			<key>isController</key>
 			<true/>
 			<key>key</key>
-			<string>AutoSoloApps</string>
+			<string>HiddenApps</string>
 			<key>label</key>
-			<string>Auto-Solo Apps</string>
+			<string>Hidden Apps</string>
 			<key>sections</key>
 			<array>
 				<dict>
@@ -763,216 +233,10 @@
 					<string>Visible</string>
 				</dict>
 			</array>
+			<key>symbol</key>
+			<string>eye.slash.fill</string>
 			<key>useSearchBar</key>
 			<true/>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSGroupCell</string>
-			<key>footerText</key>
-			<string>Changes show in the preview. Show Test Button places it on screen.</string>
-			<key>label</key>
-			<string>Solo Button</string>
-		</dict>
-		<dict>
-			<key>cell</key>
-			<string>PSStaticTextCell</string>
-			<key>cellClass</key>
-			<string>MSPreviewCell</string>
-			<key>height</key>
-			<integer>150</integer>
-			<key>id</key>
-			<string>Preview</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSegmentCell</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>SoloShape</string>
-			<key>validTitles</key>
-			<array>
-				<string>Circle</string>
-				<string>Rounded Square</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>1</integer>
-			</array>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSegmentCell</string>
-			<key>default</key>
-			<integer>0</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>key</key>
-			<string>SoloTheme</string>
-			<key>validTitles</key>
-			<array>
-				<string>Automatic</string>
-				<string>Light</string>
-				<string>Dark</string>
-			</array>
-			<key>validValues</key>
-			<array>
-				<integer>0</integer>
-				<integer>1</integer>
-				<integer>2</integer>
-			</array>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>chooseColor:</string>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>cellClass</key>
-			<string>MSColorCell</string>
-			<key>key</key>
-			<string>SoloIconColor</string>
-			<key>label</key>
-			<string>Icon Color</string>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>chooseColor:</string>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>cellClass</key>
-			<string>MSColorCell</string>
-			<key>key</key>
-			<string>SoloBackground</string>
-			<key>label</key>
-			<string>Background</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>default</key>
-			<integer>72</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>inlineLabel</key>
-			<string>Size</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>SoloSize</string>
-			<key>max</key>
-			<integer>96</integer>
-			<key>min</key>
-			<integer>44</integer>
-			<key>segmentCount</key>
-			<integer>13</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>px</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>default</key>
-			<integer>100</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>inlineLabel</key>
-			<string>Opacity</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>SoloOpacity</string>
-			<key>max</key>
-			<integer>100</integer>
-			<key>min</key>
-			<integer>20</integer>
-			<key>segmentCount</key>
-			<integer>16</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>%</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>default</key>
-			<integer>50</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>inlineLabel</key>
-			<string>Horizontal</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>SoloPositionX</string>
-			<key>max</key>
-			<integer>100</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>segmentCount</key>
-			<integer>100</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>%</string>
-		</dict>
-		<dict>
-			<key>PostNotification</key>
-			<string>com.goldenappleguy.mixer/changed</string>
-			<key>cell</key>
-			<string>PSSliderCell</string>
-			<key>cellClass</key>
-			<string>MSIntegerSliderCell</string>
-			<key>default</key>
-			<integer>12</integer>
-			<key>defaults</key>
-			<string>com.goldenappleguy.mixer</string>
-			<key>inlineLabel</key>
-			<string>Vertical</string>
-			<key>isSegmented</key>
-			<true/>
-			<key>key</key>
-			<string>SoloPositionY</string>
-			<key>max</key>
-			<integer>100</integer>
-			<key>min</key>
-			<integer>0</integer>
-			<key>segmentCount</key>
-			<integer>100</integer>
-			<key>showValue</key>
-			<true/>
-			<key>valueSuffix</key>
-			<string>%</string>
-		</dict>
-		<dict>
-			<key>action</key>
-			<string>showTestButton:</string>
-			<key>cell</key>
-			<string>PSButtonCell</string>
-			<key>label</key>
-			<string>Show Test Button</string>
 		</dict>
 	</array>
 	<key>title</key>

@@ -24,6 +24,58 @@
       "banner": { "subtitle": "{out}", "failed": "No such app" }
     },
     {
+      "command": "boost",
+      "name": "Master Boost",
+      "icon": "speaker.wave.3.fill",
+      "options": [
+        { "id": "mode", "title": "Master Boost", "choices": [
+          { "word": "off", "label": "Off" },
+          { "word": "status", "label": "Status" } ] }
+      ],
+      "input": { "title": "Master Boost", "placeholder": "150" },
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "boost", "{input}"], "as": "out", "stopOnError": true, "if": { "var": "mode", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "boost", "{mode}"], "as": "out", "stopOnError": true }
+      ],
+      "banner": { "subtitle": "{out}", "failed": "Volume Boost is off" }
+    },
+    {
+      "command": "eq",
+      "name": "Equalizer",
+      "icon": "slider.vertical.3",
+      "options": [
+        { "id": "mode", "title": "Equalizer", "choices": [
+          { "word": "toggle", "label": "Toggle" },
+          { "word": "on", "label": "On" },
+          { "word": "off", "label": "Off" },
+          { "word": "status", "label": "Status" } ] }
+      ],
+      "input": { "title": "Preset", "placeholder": "Bass Boost" },
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "eq", "preset", "{input}"], "as": "out", "stopOnError": true, "if": { "var": "mode", "unset": true } },
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "eq", "{mode}"], "as": "out", "stopOnError": true }
+      ],
+      "banner": { "subtitle": "{out}", "failed": "The equalizer needs iOS 17" }
+    },
+    {
+      "command": "appaudio-open",
+      "name": "Open App Audio",
+      "icon": "square.grid.2x2.fill",
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "appaudio", "open"], "as": "out", "stopOnError": true }
+      ],
+      "banner": { "failed": "No app is open" }
+    },
+    {
+      "command": "pills",
+      "name": "Show Volume Sliders",
+      "icon": "slider.vertical.3",
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "pills"], "as": "out", "stopOnError": true }
+      ],
+      "banner": { "failed": "Only with headphones or another output" }
+    },
+    {
       "command": "playback",
       "name": "App Playback",
       "icon": "playpause.fill",

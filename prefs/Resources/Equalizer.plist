@@ -1,0 +1,117 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>A 10-band equalizer for everything the phone plays, opened with the EQ button at the top of Mixer Volumes.</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>EQEnabled</string>
+			<key>label</key>
+			<string>Equalizer</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Otherwise the iPhone Speaker, Bluetooth and other outputs each keep their own curve.</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<false/>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>EQSameAll</string>
+			<key>label</key>
+			<string>Same Curve for All Outputs</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Lowers the level by the largest boost so boosted bands don't distort. While a band is boosted, the limiter always runs.</string>
+			<key>label</key>
+			<string>Preamp</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSwitchCell</string>
+			<key>default</key>
+			<true/>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>key</key>
+			<string>EQPreampAuto</string>
+			<key>label</key>
+			<string>Automatic Preamp</string>
+		</dict>
+		<dict>
+			<key>PostNotification</key>
+			<string>com.goldenappleguy.mixer/changed</string>
+			<key>cell</key>
+			<string>PSSliderCell</string>
+			<key>cellClass</key>
+			<string>MSIntegerSliderCell</string>
+			<key>decimals</key>
+			<integer>1</integer>
+			<key>default</key>
+			<real>0.0</real>
+			<key>defaults</key>
+			<string>com.goldenappleguy.mixer</string>
+			<key>inlineLabel</key>
+			<string>Preamp</string>
+			<key>isSegmented</key>
+			<true/>
+			<key>key</key>
+			<string>EQPreamp</string>
+			<key>max</key>
+			<real>0.0</real>
+			<key>min</key>
+			<real>-12</real>
+			<key>segmentCount</key>
+			<integer>24</integer>
+			<key>showValue</key>
+			<true/>
+			<key>valueSuffix</key>
+			<string> dB</string>
+		</dict>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupCell</string>
+			<key>footerText</key>
+			<string>Every output's curve goes back to flat. Saved presets are kept.</string>
+		</dict>
+		<dict>
+			<key>action</key>
+			<string>resetEqualizer:</string>
+			<key>cell</key>
+			<string>PSButtonCell</string>
+			<key>label</key>
+			<string>Reset Equalizer</string>
+		</dict>
+	</array>
+	<key>title</key>
+	<string>Equalizer</string>
+</dict>
+</plist>

@@ -180,6 +180,42 @@ static BOOL listPending;
 #define blog plog
 #define MIXDIR "/var/mobile/Library/Caches/com.apple.mediaserverd/"
 #import "../audio/Boost.h"
+
+// The equalizer (Boost.h runs it in the output stage, as on iOS 17). SpringBoard writes eq.plist here and posts
+// its notification; eq.ready tells SpringBoard the output stage is in; eq.off = kill switch.
+static BOOL mxEQOffSwitch(void) { return access([logDir stringByAppendingPathComponent:@"eq.off"].UTF8String, F_OK) == 0; }
+static void mxEQLoad14(void) {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:[logDir stringByAppendingPathComponent:@"eq.plist"]];
+    float gains[3][MXEQ_BANDS] = {{0}}, pre[3] = {0};
+    NSArray *curves = [d[@"curves"] isKindOfClass:NSArray.class] ? d[@"curves"] : @[];
+    for (NSUInteger c = 0; c < 3 && c < curves.count; c++) {
+        NSDictionary *cv = [curves[c] isKindOfClass:NSDictionary.class] ? curves[c] : nil;
+        NSArray *g = [cv[@"gains"] isKindOfClass:NSArray.class] ? cv[@"gains"] : nil;
+        for (NSUInteger b = 0; b < MXEQ_BANDS && b < g.count; b++)
+            if ([g[b] respondsToSelector:@selector(floatValue)]) gains[c][b] = [g[b] floatValue];
+        if ([cv[@"pre"] respondsToSelector:@selector(floatValue)]) pre[c] = [cv[@"pre"] floatValue];
+    }
+    BOOL on = [d[@"on"] respondsToSelector:@selector(boolValue)] && [d[@"on"] boolValue] && !mxEQOffSwitch();
+    uint32_t route = [d[@"route"] respondsToSelector:@selector(unsignedIntValue)] ? MIN(2u, [d[@"route"] unsignedIntValue]) : 2;
+    mxEQSetParams(on, route, gains, pre);
+    static int lastOn = -1; static uint32_t lastRoute = 99;
+    if (lastOn != on || lastRoute != route) {
+        lastOn = on; lastRoute = route;
+        plog(@"EQ %@, output class %u", on ? @"on" : @"off", route);
+    }
+}
+static void mxEQStart14(void) {
+    NSString *ready = [logDir stringByAppendingPathComponent:@"eq.ready"];
+    unlink(ready.UTF8String);
+    if (!mxbInstalled || mxEQOffSwitch()) return;
+    mxEQLoad14();
+    int tok;
+    notify_register_dispatch("com.goldenappleguy.mixer.audio.eq", &tok, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(int t) {
+        @autoreleasepool { @try { mxEQLoad14(); } @catch (NSException *e) {} }
+    });
+    [[@"1" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:ready options:0 error:nil];
+    plog(@"EQ ready");
+}
 #define switchOnDebug (access(MIXDIR "boost.debug", F_OK) == 0)
 
 // ---- Per-app volume ----
@@ -398,6 +434,7 @@ static void trackAndKick(id s, BOOL keep) {
         if (!fn) { plog(@"CMSUtility_ShouldInterrupt not found: not hooking"); return; }
         MSHookFunction(mxSign(fn), (void *)mx_should, (void **)&orig_should);
         mxBoostInstall(false);
+        mxEQStart14();
         if (c && access([logDir stringByAppendingPathComponent:@"list.off"].UTF8String, F_OK) != 0) {
             trackedSessions = [NSHashTable weakObjectsHashTable];
             trackLock = [NSObject new];

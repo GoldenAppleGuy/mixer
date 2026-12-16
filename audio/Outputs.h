@@ -142,12 +142,18 @@ static BOOL mxoAlertPlaying(void) {
     return NO;
 }
 static void mxoApplySpeakerGain(void) { mxBoostSetSpeakerGain(mxoAlertOn ? 1.0f : mxoSpkUser * mxoSpkBoost); }
-static void mxoReadVolume(int token) {
-    uint64_t v = 0;
-    notify_get_state(token, &v);
+// SpringBoard sets SPKIOS once iOS's own media volume for the speaker carries the level (it sets that volume from
+// SPKVOL): then no gain of ours goes on top, or the two would multiply. Without it (older SpringBoard part, a system
+// without the call) the level is a gain here, as before.
+#define SPKIOS "com.goldenappleguy.mixer.speaker.ioslevel"
+static int mxoVolTok, mxoIOSTok;
+static void mxoReadVolume(void) {
+    uint64_t v = 0, ios = 0;
+    if (mxoVolTok) notify_get_state(mxoVolTok, &v);
+    if (mxoIOSTok) notify_get_state(mxoIOSTok, &ios);
     v = v ? MIN(v - 1, 1000) : 1000;
     float g = v / 1000.0f;
-    mxoSpkUser = g * g; // slider position to loudness: square curve, like a fader
+    mxoSpkUser = ios == 1 ? 1.0f : g * g; // slider position to loudness: square curve, like a fader
     mxoApplySpeakerGain();
 }
 // No polling: CoreAudio tells when the speaker output starts or stops running ('goin' listener on its device), and
@@ -193,9 +199,46 @@ static void mxoSetSpeakerBoost(float b) {
         blog(@"OUTPUTS speaker boost %.0f%%", b * 100);
     });
 }
+// A playing session of an app with a rule that isn't on the rule's output: move it. Most apps' sessions get the rule
+// as iOS sets them up (the hooks above), but some never pass through there (Hinge's video player plays on the
+// phone's output although its app is set to the speaker). Twice per session at most, so one iOS won't move can't
+// be retried on every cycle. Queue q.
+static void mxoEnforce(void) {
+    if (!mxoUpdate || !mxoBehaviourKey) return;
+    os_unfair_lock_lock(&mxoLock);
+    NSUInteger n = mxoRules.count;
+    os_unfair_lock_unlock(&mxoLock);
+    if (!n) return;
+    static NSMapTable *tries; // session -> moves made
+    if (!tries) tries = [NSMapTable weakToStrongObjectsMapTable];
+    id mgr = mixMgr();
+    NSArray *sessions = mgr ? [mgr copyMXCoreSessionList] : nil;
+    for (id s in sessions) {
+        @try {
+            if (![s isPlaying] || ![[s clientPID] intValue]) continue;
+            NSArray *want = mxoDestFor(s);
+            if (!want.count) continue;
+            NSArray *has = [s audioDestinationPriority];
+            if ([has isKindOfClass:NSArray.class] && [has.firstObject isEqual:want.firstObject]) continue;
+            int done = [[tries objectForKey:s] intValue];
+            if (done >= 2) continue;
+            [tries setObject:@(done + 1) forKey:s];
+            id b = [s audioBehaviour];
+            if ([b isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *m = [b mutableCopy];
+                m[mxoBehaviourKey] = want;
+                [s setAudioBehaviour:m];
+            }
+            [s setAudioDestinationPriority:want];
+            mxoUpdate(s);
+            blog(@"OUTPUTS moved %@ -> %@ (playing on another output)", [s displayID],
+                 [[s audioDestinationPriority] componentsJoinedByString:@" "] ?: @"?");
+        } @catch (NSException *e) { blog(@"OUTPUTS enforce exception %@", e.name); }
+    }
+}
 static void mxoKick(void) {
     if (!mxoQ) return;
-    dispatch_async(mxoQ, ^{ @autoreleasepool { mxoSpeakerTick(); } });
+    dispatch_async(mxoQ, ^{ @autoreleasepool { mxoEnforce(); mxoSpeakerTick(); } });
 }
 // the speaker's device: listen for it starting and stopping (each device once; a new one replaces it on a new HAL setup)
 typedef OSStatus (*MXOAddListenerFn)(uint32_t, const MXBPropAddress *, dispatch_queue_t, void (^)(uint32_t, const MXBPropAddress *));
@@ -255,12 +298,12 @@ static void mxOutputsInstall(const MXImage *im) {
     static dispatch_queue_t q;
     q = dispatch_queue_create("mixer.audio.outputs", DISPATCH_QUEUE_SERIAL);
     // the speaker's own volume and whether it is in use (Output Volume module); works with or without the rules
-    static int volTok, chk;
-    notify_register_dispatch(SPKVOL, &volTok, q, ^(int t) { mxoReadVolume(t); });
-    uint64_t v0 = 0;
-    notify_register_check(SPKVOL, &chk);
-    notify_get_state(chk, &v0);
-    if (v0) dispatch_sync(q, ^{ mxoReadVolume(chk); });
+    static int volWatch, iosWatch;
+    notify_register_check(SPKVOL, &mxoVolTok);
+    notify_register_check(SPKIOS, &mxoIOSTok);
+    notify_register_dispatch(SPKVOL, &volWatch, q, ^(int t) { mxoReadVolume(); });
+    notify_register_dispatch(SPKIOS, &iosWatch, q, ^(int t) { mxoReadVolume(); });
+    dispatch_sync(q, ^{ mxoReadVolume(); });
     mxoQ = q;
     mxbOnSpeakerDevice = mxoWatchSpeaker;
     if (atomic_load(&mxbSpkDev)) mxoWatchSpeaker(atomic_load(&mxbSpkDev)); // wrapped before this ran

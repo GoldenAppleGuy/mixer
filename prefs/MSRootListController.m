@@ -39,6 +39,28 @@ static void MSSetPrefs(NSDictionary *values) {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), MS_CHANGED, NULL, NULL, YES);
 }
 
+// A row's icon, as in iOS's own Settings: a white symbol on a coloured rounded square
+static UIImage *MSSettingsIcon(NSString *symbol, NSString *colorName) {
+    const CGFloat side = 29.0;
+    UIColor *color = nil;
+    SEL sel = NSSelectorFromString([colorName stringByAppendingString:@"Color"] ?: @"");
+    if (colorName && [UIColor respondsToSelector:sel]) color = ((UIColor *(*)(id, SEL))objc_msgSend)(UIColor.class, sel);
+    color = color ?: UIColor.systemGrayColor;
+    UIImageSymbolConfiguration *config = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    UIImage *glyph = [UIImage systemImageNamed:symbol withConfiguration:config] ?: [UIImage systemImageNamed:@"gearshape.fill" withConfiguration:config];
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [color setFill];
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, side, side) cornerRadius:6.5] fill];
+        UIImage *white = [glyph imageWithTintColor:UIColor.whiteColor renderingMode:UIImageRenderingModeAlwaysOriginal];
+        CGSize size = white.size;
+        CGFloat scale = MIN(1.0, MIN(19.0 / MAX(size.width, 1), 19.0 / MAX(size.height, 1)));
+        size = CGSizeMake(size.width * scale, size.height * scale);
+        [white drawInRect:CGRectMake((side - size.width) / 2, (side - size.height) / 2, size.width, size.height)];
+    }];
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+
 static NSString *MSLocalized(NSString *key) {
     return key;
 }
@@ -226,7 +248,13 @@ static void MSRegisterSelectedFirstListController(void) {
 
 - (NSArray *)specifiers {
     if (!_specifiers) {
-        NSMutableArray *specifiers = [[self loadSpecifiersFromPlistName:@"Root" target:self] mutableCopy];
+        // the main page (Root) links to a page per topic: each is this controller loading its own plist
+        NSString *page = [self.specifier propertyForKey:@"plist"] ?: @"Root";
+        NSMutableArray *specifiers = [[self loadSpecifiersFromPlistName:page target:self] mutableCopy];
+        for (PSSpecifier *s in specifiers) {
+            NSString *symbol = [s propertyForKey:@"symbol"];
+            if (symbol) [s setProperty:MSSettingsIcon(symbol, [s propertyForKey:@"iconColor"]) forKey:@"iconImage"];
+        }
         NSArray *(^matching)(NSString *, NSString *) = ^NSArray *(NSString *property, NSString *value) {
             return [specifiers filteredArrayUsingPredicate:[NSPredicate predicateWithBlock:^BOOL(PSSpecifier *specifier, NSDictionary *bindings) {
                 return [[specifier propertyForKey:property] isEqualToString:value];
@@ -247,14 +275,15 @@ static void MSRegisterSelectedFirstListController(void) {
         if (!ios17) [specifiers removeObjectsInArray:matching(@"minOS", @"17")];
         if (!ios17) for (PSSpecifier *g in matching(@"label", @"Volume Boost")) {
             NSString *f = [g propertyForKey:@"footerText"];
+            if (!f) continue; // the main page's link
             NSRange r = [f rangeOfString:@"Speaker Boost raises"];
             NSRange end = r.location == NSNotFound ? r : [f rangeOfString:@"limiter. " options:0 range:NSMakeRange(r.location, f.length - r.location)];
             if (end.location != NSNotFound) [g setProperty:[f stringByReplacingCharactersInRange:NSMakeRange(r.location, NSMaxRange(end) - r.location) withString:@""] forKey:@"footerText"];
         }
         if (!msAppAudioReady) [specifiers removeObjectsInArray:matching(@"id", @"AppAudio")];
-        for (PSSpecifier *g in matching(@"label", @"Volume Mixer")) { // App Audio: no output before iOS 17, nor without AltList
+        for (PSSpecifier *g in matching(@"id", @"AppsGroup")) { // App Audio: no output before iOS 17, nor without AltList
             NSString *f = [g propertyForKey:@"footerText"];
-            if (!msAppAudioReady) f = [f stringByReplacingOccurrencesOfString:@" App Audio sets an app's volume and output before it plays." withString:@""];
+            if (!msAppAudioReady) f = [f stringByReplacingOccurrencesOfString:@"App Audio sets each app’s volume and output before it plays. " withString:@""];
             else if (!ios17) f = [f stringByReplacingOccurrencesOfString:@"volume and output before" withString:@"volume before"];
             if (f) [g setProperty:f forKey:@"footerText"];
         }
@@ -401,9 +430,56 @@ static void MSSettingsChanged(CFNotificationCenterRef center, void *observer, CF
     dispatch_async(dispatch_get_main_queue(), ^{ [controller refreshAppearanceRows]; });
 }
 
+// mixerctl appaudio open (the add-on's Open App Audio) leaves the app here and opens Settings at Mixer: the main page
+// then opens App Audio and that app's page. Taken once, and only while fresh.
+#define MS_OPEN_APPAUDIO @"/var/mobile/Library/Caches/com.goldenappleguy.mixer/openappaudio.plist"
+- (BOOL)msIsMainPage { return ![self.specifier propertyForKey:@"plist"]; }
+- (void)msOpenPendingAppAudio {
+    if (![self msIsMainPage] || !self.view.window) return;
+    NSDictionary *req = [NSDictionary dictionaryWithContentsOfFile:MS_OPEN_APPAUDIO];
+    if (!req) return;
+    [NSFileManager.defaultManager removeItemAtPath:MS_OPEN_APPAUDIO error:nil];
+    NSString *app = req[@"app"];
+    double at = [req[@"at"] doubleValue];
+    if (![app isKindOfClass:NSString.class] || !app.length || fabs(CFAbsoluteTimeGetCurrent() - at) > 20 || !msAppAudioReady) return;
+    PSSpecifier *row = nil;
+    for (PSSpecifier *sp in self.specifiers) if ([[sp propertyForKey:@"id"] isEqual:@"AppAudio"]) { row = sp; break; }
+    Class listClass = NSClassFromString(@"MSAppAudioListController"), pageClass = NSClassFromString(@"MSAppAudioController");
+    if (!row || !listClass || !pageClass) return;
+    [self.navigationController popToViewController:self animated:NO];
+    PSListController *list = [listClass new];
+    [list setSpecifier:row];
+    [list setRootController:self.rootController];
+    [list setParentController:self];
+    [self.navigationController pushViewController:list animated:NO];
+    NSString *name = app;
+    Class proxy = NSClassFromString(@"LSApplicationProxy");
+    id p = [proxy respondsToSelector:NSSelectorFromString(@"applicationProxyForIdentifier:")] ?
+        ((id (*)(id, SEL, NSString *))objc_msgSend)(proxy, NSSelectorFromString(@"applicationProxyForIdentifier:"), app) : nil;
+    NSString *ln = [p respondsToSelector:NSSelectorFromString(@"localizedName")] ? ((NSString *(*)(id, SEL))objc_msgSend)(p, NSSelectorFromString(@"localizedName")) : nil;
+    if ([ln isKindOfClass:NSString.class] && ln.length) name = ln;
+    PSSpecifier *spec = [PSSpecifier preferenceSpecifierNamed:name target:list set:nil get:nil detail:pageClass cell:PSLinkCell edit:nil];
+    [spec setProperty:app forKey:@"applicationIdentifier"];
+    PSListController *page = [pageClass new];
+    SEL setApp = NSSelectorFromString(@"setApplicationID:"); // AltList's page reads its app from here
+    if ([page respondsToSelector:setApp]) ((void (*)(id, SEL, NSString *))objc_msgSend)(page, setApp, app);
+    [page setSpecifier:spec];
+    [page setRootController:self.rootController];
+    [page setParentController:list];
+    [self.navigationController pushViewController:page animated:YES];
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self msOpenPendingAppAudio];
+}
+- (void)msBecameActive {
+    [self refreshAppearanceRows];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self msOpenPendingAppAudio]; });
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(refreshAppearanceRows) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(msBecameActive) name:UIApplicationDidBecomeActiveNotification object:nil];
     CFNotificationCenterAddObserver(CFNotificationCenterGetDarwinNotifyCenter(), (__bridge const void *)self, MSSettingsChanged,
                                     MS_CHANGED, NULL, CFNotificationSuspensionBehaviorDeliverImmediately);
 }
@@ -414,8 +490,25 @@ static void MSSettingsChanged(CFNotificationCenterRef center, void *observer, CF
 }
 
 
+- (void)openGuide:(PSSpecifier *)specifier {
+    UIViewController *guide = [NSClassFromString(@"MSGuideController") new];
+    guide.modalPresentationStyle = UIModalPresentationPageSheet;
+    __weak typeof(self) weakSelf = self;
+    objc_setAssociatedObject(guide, "openControlCenter", ^{ [weakSelf openControlCenter:nil]; }, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    [self presentViewController:guide animated:YES completion:nil];
+}
+
 - (void)showTestButton:(PSSpecifier *)specifier {
     CFNotificationCenterPostNotification(CFNotificationCenterGetDarwinNotifyCenter(), CFSTR("com.goldenappleguy.mixer/test"), NULL, NULL, YES);
+}
+// Every output's curve back to flat (saved presets stay). Mixer in SpringBoard keeps the curves.
+- (void)resetEqualizer:(PSSpecifier *)specifier {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"Reset Equalizer?" message:@"Every output's curve goes back to flat. Saved presets are kept." preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"Reset" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
+        notify_post("com.goldenappleguy.mixer/eqreset");
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
 }
 @end
 
@@ -782,5 +875,161 @@ static Class MSPaddedSliderClass(Class base) {
     _backdrop.frame = self.contentView.bounds;
     [CATransaction commit];
     _button.center = CGPointMake(CGRectGetMidX(self.contentView.bounds), CGRectGetMidY(self.contentView.bounds));
+}
+@end
+
+
+#pragma mark - Rows that run an action
+
+// A button row that looks like the other rows (icon, plain text, chevron) instead of tinted button text
+@interface MSActionLinkCell : PSTableCell
+@end
+@implementation MSActionLinkCell
+- (void)refreshCellContentsWithSpecifier:(PSSpecifier *)specifier {
+    [super refreshCellContentsWithSpecifier:specifier];
+    self.textLabel.textColor = UIColor.labelColor;
+    self.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+}
+- (void)tintColorDidChange {
+    [super tintColorDidChange];
+    self.textLabel.textColor = UIColor.labelColor;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    self.textLabel.textColor = UIColor.labelColor;
+}
+@end
+
+#pragma mark - Getting Started
+
+// A short step-by-step guide for first use: one step at a time, Back and Next, a swipe also turns the page
+@interface MSGuideController : UIViewController
+@end
+@implementation MSGuideController {
+    NSArray<NSDictionary *> *_steps;
+    NSUInteger _index;
+    UIImageView *_icon;
+    UILabel *_count, *_title, *_body;
+    UIButton *_action, *_back, *_next;
+    UIStackView *_content;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.systemBackgroundColor;
+    BOOL ios17 = NO;
+    if (@available(iOS 17.0, *)) ios17 = YES;
+    NSMutableArray *steps = [NSMutableArray arrayWithArray:@[
+        @{@"symbol": @"switch.2", @"color": @"systemGray", @"title": @"Add Mixer Player",
+          @"body": ios17 ? @"Add Mixer Player in Control Center settings. It has a page for each app that plays and the volume mixer. The output volume modules can be added there too, one for each output."
+                         : @"Add Mixer Player in Control Center settings. It has a page for each app that plays and the volume mixer.",
+          @"action": @"Open Control Center Settings"},
+        @{@"symbol": @"music.note.list", @"color": @"systemPink", @"title": @"Play Together",
+          @"body": @"Start a sound while another plays: both keep going. Mixing sets which apps join in and which interrupt as usual."},
+        @{@"symbol": @"slider.vertical.3", @"color": @"systemOrange", @"title": @"Set Each Volume",
+          @"body": @"Mixer Volumes in Control Center gives every app its own slider. With Volume Boost, an app can go above 100%."},
+    ]];
+    if (ios17) [steps addObject:@{@"symbol": @"hifispeaker.fill", @"color": @"systemBlue", @"title": @"Choose an Output",
+          @"body": @"With headphones or another output connected, App Audio can keep an app on the iPhone Speaker. The volume buttons then show a slider for each output and for each app playing."}];
+    [steps addObjectsFromArray:@[
+        @{@"symbol": @"pause.circle.fill", @"color": @"systemGreen", @"title": @"Solo",
+          @"body": @"When a new sound starts, the Solo button offers to pause the rest. Auto-Solo can do it on its own."},
+        @{@"symbol": @"checkmark", @"color": @"systemIndigo", @"title": @"All Set",
+          @"body": @"Everything else is in these settings, grouped by topic. This guide stays at the top of the page."},
+    ]];
+    _steps = steps;
+
+    _icon = [UIImageView new];
+    _icon.contentMode = UIViewContentModeScaleAspectFit;
+    [_icon.widthAnchor constraintEqualToConstant:72].active = YES;
+    [_icon.heightAnchor constraintEqualToConstant:72].active = YES;
+    _count = [UILabel new];
+    _count.font = [UIFont preferredFontForTextStyle:UIFontTextStyleFootnote];
+    _count.textColor = UIColor.secondaryLabelColor;
+    _title = [UILabel new];
+    _title.font = [UIFont systemFontOfSize:28 weight:UIFontWeightBold];
+    _title.textAlignment = NSTextAlignmentCenter;
+    _title.numberOfLines = 0;
+    _body = [UILabel new];
+    _body.font = [UIFont preferredFontForTextStyle:UIFontTextStyleBody];
+    _body.textColor = UIColor.secondaryLabelColor;
+    _body.textAlignment = NSTextAlignmentCenter;
+    _body.numberOfLines = 0;
+    _action = [UIButton buttonWithType:UIButtonTypeSystem];
+    _action.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    [_action addTarget:self action:@selector(runAction) forControlEvents:UIControlEventTouchUpInside];
+
+    _content = [[UIStackView alloc] initWithArrangedSubviews:@[_icon, _count, _title, _body, _action]];
+    _content.axis = UILayoutConstraintAxisVertical;
+    _content.alignment = UIStackViewAlignmentCenter;
+    _content.spacing = 12;
+    [_content setCustomSpacing:24 afterView:_icon];
+    [_content setCustomSpacing:20 afterView:_body];
+    _content.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:_content];
+
+    _back = [UIButton buttonWithType:UIButtonTypeSystem];
+    [_back setTitle:@"Back" forState:UIControlStateNormal];
+    _back.titleLabel.font = [UIFont systemFontOfSize:17];
+    [_back addTarget:self action:@selector(goBack) forControlEvents:UIControlEventTouchUpInside];
+    _next = [UIButton buttonWithType:UIButtonTypeSystem];
+    _next.titleLabel.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    _next.backgroundColor = UIColor.systemBlueColor;
+    [_next setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    _next.layer.cornerRadius = 14;
+    _next.layer.cornerCurve = kCACornerCurveContinuous;
+    [_next addTarget:self action:@selector(goNext) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeClose];
+    [close addTarget:self action:@selector(finish) forControlEvents:UIControlEventTouchUpInside];
+    for (UIView *v in @[_back, _next, close]) { v.translatesAutoresizingMaskIntoConstraints = NO; [self.view addSubview:v]; }
+
+    UILayoutGuide *g = self.view.layoutMarginsGuide, *safe = self.view.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [close.topAnchor constraintEqualToAnchor:safe.topAnchor constant:16],
+        [close.trailingAnchor constraintEqualToAnchor:g.trailingAnchor],
+        [_content.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:12],
+        [_content.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-12],
+        [_content.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor constant:-40],
+        [_next.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-20],
+        [_next.leadingAnchor constraintEqualToAnchor:g.leadingAnchor constant:8],
+        [_next.trailingAnchor constraintEqualToAnchor:g.trailingAnchor constant:-8],
+        [_next.heightAnchor constraintEqualToConstant:50],
+        [_back.bottomAnchor constraintEqualToAnchor:_next.topAnchor constant:-8],
+        [_back.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+    ]];
+    for (NSNumber *dir in @[@(UISwipeGestureRecognizerDirectionLeft), @(UISwipeGestureRecognizerDirectionRight)]) {
+        UISwipeGestureRecognizer *sw = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(swiped:)];
+        sw.direction = dir.unsignedIntegerValue;
+        [self.view addGestureRecognizer:sw];
+    }
+    [self show:0 animated:NO];
+}
+- (void)show:(NSUInteger)i animated:(BOOL)animated {
+    _index = MIN(i, _steps.count - 1);
+    NSDictionary *st = _steps[_index];
+    void (^fill)(void) = ^{
+        self->_icon.image = MSSettingsIcon(st[@"symbol"], st[@"color"]);
+        self->_count.text = [NSString stringWithFormat:@"Step %lu of %lu", (unsigned long)self->_index + 1, (unsigned long)self->_steps.count];
+        self->_title.text = st[@"title"];
+        self->_body.text = st[@"body"];
+        [self->_action setTitle:st[@"action"] forState:UIControlStateNormal];
+        self->_action.hidden = !st[@"action"];
+        self->_back.hidden = self->_index == 0;
+        [self->_next setTitle:self->_index + 1 == self->_steps.count ? @"Done" : @"Next" forState:UIControlStateNormal];
+    };
+    if (!animated) { fill(); return; }
+    [UIView transitionWithView:_content duration:0.25 options:UIViewAnimationOptionTransitionCrossDissolve animations:fill completion:nil];
+    [UIView performWithoutAnimation:^{ [self->_next setTitle:self->_index + 1 == self->_steps.count ? @"Done" : @"Next" forState:UIControlStateNormal]; [self->_next layoutIfNeeded]; }];
+    _back.hidden = _index == 0;
+}
+- (void)goNext { if (_index + 1 >= _steps.count) [self finish]; else [self show:_index + 1 animated:YES]; }
+- (void)goBack { if (_index > 0) [self show:_index - 1 animated:YES]; }
+- (void)swiped:(UISwipeGestureRecognizer *)sw {
+    if (sw.direction == UISwipeGestureRecognizerDirectionLeft) { if (_index + 1 < _steps.count) [self show:_index + 1 animated:YES]; }
+    else [self goBack];
+}
+- (void)finish { [self dismissViewControllerAnimated:YES completion:nil]; }
+- (void)runAction {
+    void (^open)(void) = objc_getAssociatedObject(self, "openControlCenter");
+    [self dismissViewControllerAnimated:YES completion:^{ if (open) open(); }];
 }
 @end

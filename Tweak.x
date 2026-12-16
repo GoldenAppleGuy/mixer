@@ -1,4 +1,10 @@
 #import <os/lock.h>
+// Use iPhone Microphone (Bluetooth headphones keep A2DP while apps record from the iPhone) is held back: calls in apps
+// that don't allow A2DP fall to the iPhone speaker (fix in progress: tweaks/mixer-mic-a2dp-calls.patch). Build with
+// MIXER_MIC=1 to bring it back.
+#ifndef MIXER_MIC
+#define MIXER_MIC 0
+#endif
 #import <Foundation/Foundation.h>
 #import "MXLog.h"
 #import "MXBattery.h"
@@ -212,6 +218,7 @@ static void msWriteMixFilter(void) {
         @"WebAudio": @(webAudioMode),
         @"AppPaths": [appPaths copy],
         @"ServiceApps": serviceApps,
+        @"PhoneMic": @(MIXER_MIC && [msPref(@"PhoneMic") respondsToSelector:@selector(boolValue)] && [msPref(@"PhoneMic") boolValue]),
     };
     static NSDictionary *lastWritten;
     if (!lastWritten) lastWritten = [NSDictionary dictionaryWithContentsOfFile:@(MIXFILTERP)] ?: @{};
@@ -1047,6 +1054,14 @@ static NSSet *msPlayingBundles(void);
 // The app that started last is kept for "mixerctl last".
 static NSString *msAppName(NSString *bundle);
 static NSString *msLastStarted;
+// when each app last stopped playing (CACurrentMediaTime), for the mixer's rows: main thread
+static NSMutableDictionary<NSString *, NSNumber *> *msAppStoppedAt;
+// how long an app that stopped keeps its volume pill and its mixer row (Settings > Volume Buttons > Stopped Apps)
+static double msAppKeepSeconds(void) { return msPrefNumber(@"AppKeepSeconds", 120, 10, 3600); }
+static BOOL msAppStoppedRecently(NSString *b) {
+    NSNumber *at = b ? msAppStoppedAt[b] : nil;
+    return at && CACurrentMediaTime() - at.doubleValue < msAppKeepSeconds();
+}
 static void msPublishPlaying(NSSet *now) {
     static int countToken, eventToken;
     static NSSet *before;
@@ -1091,6 +1106,12 @@ static void soloEvaluate(void) {
             }
         }
         sessionPlaying = [sp copy];
+        // stop times for Stopped Apps, from every playing session (ambient and mixing ones too, unlike the solo set)
+        static NSSet *wasPlaying;
+        NSSet *nowPlaying = [sp keysOfEntriesPassingTest:^BOOL(id k, NSNumber *v, BOOL *stop) { return v.boolValue; }];
+        if (!msAppStoppedAt) msAppStoppedAt = [NSMutableDictionary dictionary];
+        for (NSString *b in wasPlaying) if (![nowPlaying containsObject:b]) msAppStoppedAt[b] = @(CACurrentMediaTime());
+        wasPlaying = nowPlaying;
     }
     NSMutableDictionary *playing = [NSMutableDictionary dictionary];
     for (NSDictionary *s in sessions) {
@@ -1715,8 +1736,11 @@ static void mixerWriteVolumeKeys(NSArray *keys, float v) {
     });
 }
 // The limit came down (Volume Boost off, or a lower Maximum Boost): per-app volumes above it come down too.
+#define MXEQ_BANDS_SB 10 // the equalizer's bands (audio/EQ.h MXEQ_BANDS)
+static float msMasterValue = -1; // Master Boost as set (< 0: not read yet); see msReadMasterBoost
 static void msClampBoost(void) {
     float top = (float)msVolumeTop();
+    if (msMasterValue > top) msMasterValue = top; // Volume Boost off or a lower maximum: master comes down too
     dispatch_async(fileq, ^{
         @try {
             NSMutableDictionary *vols = [[NSDictionary dictionaryWithContentsOfFile:@(VOLFILEP)] mutableCopy];
@@ -1733,6 +1757,57 @@ static void msClampBoost(void) {
             }
         } @catch (NSException *e) { mslog(@"boost reset exception %@", e.name); }
     });
+}
+// The apps playing now or lately (Stopped Apps), for the volume pills: {id, keys, volume}, with the mixer rows' rules
+// (web audio under its browser, an app playing through Apple's MediaPlayer service under the app, hidden apps left
+// out). Playing apps come first.
+static NSArray<NSDictionary *> *msPlayingVolumeApps(void) {
+    NSArray *sessions = msLoadSessions();
+    NSDictionary *vols = [NSDictionary dictionaryWithContentsOfFile:@(VOLFILEP)] ?: @{};
+    NSMutableDictionary<NSString *, NSMutableDictionary *> *byID = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *order = [NSMutableArray array];
+    for (NSDictionary *s in sessions) {
+        NSString *d = s[@"displayID"];
+        if (![d isKindOfClass:NSString.class]) continue;
+        BOOL playingNow = [s[@"playing"] boolValue];
+        if (!playingNow && !msAppStoppedRecently(d)) continue;
+        if ([d isEqualToString:@"com.apple.MediaRemoteUI"] || [d hasPrefix:@"com.apple.accessibility.HearingCore"] || [d hasPrefix:@"com.apple.WebKit.WebContent"]) continue;
+        int pid = [s[@"pid"] intValue];
+        if (pid > 0 && kill(pid, 0) != 0 && errno != EPERM) continue;
+        NSString *rawD = [s[@"rawID"] isKindOfClass:NSString.class] ? s[@"rawID"] : d;
+        NSString *rowID = d;
+        NSMutableArray *keys = [NSMutableArray arrayWithObject:d];
+        if ([d isEqualToString:@"com.apple.WebKit.GPU"]) {
+            NSString *host = webkitParentByPID[@(pid)] ?: s[@"host"] ?: msWebHostByRBS(pid);
+            if ([host isKindOfClass:NSString.class] && host.length && ![host isEqualToString:@"com.apple.SafariViewService"]) {
+                rowID = host;
+                [keys addObject:host];
+            }
+        }
+        if (![keys containsObject:rawD]) [keys addObject:rawD];
+        if (msHidden(rowID)) continue;
+        NSMutableDictionary *m = byID[rowID];
+        if (!m) {
+            m = [@{@"id": rowID, @"keys": [NSMutableArray array]} mutableCopy];
+            byID[rowID] = m;
+            [order addObject:rowID];
+        }
+        if (playingNow) m[@"playing"] = @YES;
+        for (NSString *k in keys) if (![m[@"keys"] containsObject:k]) [m[@"keys"] addObject:k];
+    }
+    NSMutableArray *out = [NSMutableArray array];
+    [order sortWithOptions:NSSortStable usingComparator:^NSComparisonResult(NSString *a, NSString *b) {
+        return [byID[b][@"playing"] boolValue] - [byID[a][@"playing"] boolValue];
+    }];
+    for (NSString *rowID in order) {
+        NSMutableDictionary *m = byID[rowID];
+        // the level the mixer row shows: the app's own key first
+        NSNumber *v = vols[rowID];
+        for (NSString *k in m[@"keys"]) if (!v) v = vols[k];
+        m[@"volume"] = @(MIN(v ? v.floatValue : 1.0f, (float)msVolumeTop()));
+        [out addObject:m];
+    }
+    return out;
 }
 static void mixerWriteVolumeRow(NSDictionary *row, float v) {
     NSArray *keys = row[@"volKeys"];
@@ -1774,10 +1849,37 @@ static double msLimiterValue(NSString *key, double def, double min, double max) 
     double v = [n isKindOfClass:NSNumber.class] ? n.doubleValue : def;
     return isfinite(v) ? MAX(min, MIN(max, v)) : def;
 }
-// boost.plist: the limiter settings from prefs, for the audio part
+// Master Boost (iOS 17+, audiomxd): one multiplier on top of each app's own volume, for real apps only (daemons,
+// calls and ringtones keep their level). Needs Volume Boost; clamped to the maximum. Kept in boost.plist.
+// the audio part writes eq.ready once its output stage is in (the equalizer and master boost run there)
+static BOOL msMasterSupported(void) { return access("/var/mobile/Library/Caches/com.apple.audiomxd/eq.ready", F_OK) == 0; }
+static float msReadMasterBoost(void) {
+    if (msMasterValue < 0) {
+        NSNumber *m = [NSDictionary dictionaryWithContentsOfFile:@(BOOSTP)][@"master"];
+        msMasterValue = [m isKindOfClass:NSNumber.class] ? m.floatValue : 1.0f;
+    }
+    if (!msMasterSupported()) return 1.0f;
+    return fminf(fmaxf(msMasterValue, 1.0f), (float)msVolumeTop());
+}
+// The apps master boost applies to: bundle IDs of real, launchable apps among the audio sessions (main thread)
+static NSArray *msLastBoostApps;
+static BOOL msIsLaunchableApp(NSString *bundle) {
+    BOOL real = NO;
+    @try {
+        Class ac = objc_getClass("SBApplicationController");
+        id ctl = ac ? ((id (*)(id, SEL))objc_msgSend)(ac, @selector(sharedInstance)) : nil;
+        if (ctl && [ctl respondsToSelector:@selector(applicationWithBundleIdentifier:)])
+            real = ((id (*)(id, SEL, id))objc_msgSend)(ctl, @selector(applicationWithBundleIdentifier:), bundle) != nil;
+    } @catch (NSException *e) {
+    }
+    return real;
+}
+// boost.plist: master boost, its apps and the limiter settings from prefs, for the audio part
 static void msWriteBoostPlist(void) {
     @try {
-        [@{@"limiter": @(msLimiterOn()),
+        [@{@"master": @(msReadMasterBoost()),
+           @"apps": msLastBoostApps ?: @[],
+           @"limiter": @(msLimiterOn()),
            @"ceilingDB": @(msLimiterValue(@"LimiterCeilingDB", -1, -12, 0)),
            @"releaseMs": @(msLimiterValue(@"LimiterReleaseMs", 80, 10, 1000)),
            @"holdMs": @(msLimiterValue(@"LimiterHoldMs", 5, 0, 50)),
@@ -1785,6 +1887,169 @@ static void msWriteBoostPlist(void) {
            @"speakerBoost": @(msLimiterValue(@"SpeakerBoost", 100, 100, 200) / 100.0)} writeToFile:@(BOOSTP) atomically:YES];
         notify_post(AVOLNOTE);
     } @catch (NSException *e) { mslog(@"boost write exception %@", e.name); }
+}
+// The one writer for the master value (master row, mixerctl boost). Returns what applies after clamping.
+static float msWriteMasterBoost(float v) {
+    msMasterValue = fminf(fmaxf(v, 1.0f), (float)msVolumeTop());
+    msWriteBoostPlist();
+    return msReadMasterBoost();
+}
+// Recompute the apps list from the sessions (SpringBoard's app controller: main thread). Written only when it changes.
+static void msUpdateBoostApps(void) {
+    NSMutableSet *set = [NSMutableSet set];
+    for (NSDictionary *s in msLoadSessions()) {
+        NSString *host = [s[@"host"] isKindOfClass:NSString.class] ? s[@"host"] : nil;
+        NSString *candidate = host.length ? host : s[@"displayID"];
+        if ([candidate isKindOfClass:NSString.class] && candidate.length && msIsLaunchableApp(candidate)) [set addObject:candidate];
+    }
+    NSArray *apps = [set.allObjects sortedArrayUsingSelector:@selector(compare:)];
+    if ([apps isEqualToArray:msLastBoostApps]) return;
+    msLastBoostApps = apps;
+    msWriteBoostPlist();
+}
+
+// ---- Equalizer (iOS 17+, audiomxd): a 10-band curve on the phone's sound, one per kind of output. SpringBoard keeps
+// the curves (prefs EQCurves: { speaker|bluetooth|other: [10 x dB] }, EQPresetNames: the preset each one was set
+// from), knows which output is in use and writes eq.plist for the audio part. Settings: EQEnabled (shows the EQ),
+// EQOff (the panel's switch), EQSameAll (one curve for every output, kept in the "other" slot),
+// EQPreampAuto / EQPreamp (dB, used when automatic preamp is off). User presets: EQUserPresets { name: [10] }.
+#define MSEQNOTE "com.goldenappleguy.mixer.audio.eq"
+#define MSEQClasses (@[@"speaker", @"bluetooth", @"other"])
+static BOOL msRouteIsBuiltIn(void);
+static BOOL msRouteIsAirPlay(void);
+static AVAudioSessionPortDescription *msRoutePort(void);
+// the equalizer runs in the output stage of whichever daemon has it: audiomxd (iOS 17+) or mediaserverd (iOS 14-16)
+static BOOL msEQSupported(void) { return access([msAudioDir() stringByAppendingPathComponent:@"eq.ready"].UTF8String, F_OK) == 0; }
+static BOOL msEQEnabled(void) { return msEQSupported() && [msPref(@"EQEnabled") boolValue]; }
+static BOOL msEQOn(void) { return msEQEnabled() && ![msPref(@"EQOff") boolValue]; }
+static BOOL msEQSameAll(void) { return [msPref(@"EQSameAll") boolValue]; }
+// The kind of output in use: 0 iPhone speaker (or receiver), 1 Bluetooth, 2 anything else (wired, USB, car, AirPlay)
+static NSUInteger msEQRouteClass(void) {
+    if (msRouteIsBuiltIn()) return 0;
+    if (msRouteIsAirPlay()) return 2;
+    NSString *t = msRoutePort().portType;
+    if ([t isEqualToString:AVAudioSessionPortBluetoothA2DP] || [t isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+        [t isEqualToString:AVAudioSessionPortBluetoothLE]) return 1;
+    return 2;
+}
+static NSString *msEQClassName(NSUInteger c) { return @[@"iPhone Speaker", @"Bluetooth", @"Other Outputs"][MIN(c, 2u)]; }
+// the slot a curve is kept in: its own, or the shared one ("other") when one curve serves every output
+static NSString *msEQSlot(NSUInteger c) { return msEQSameAll() ? @"other" : MSEQClasses[MIN(c, 2u)]; }
+
+static NSArray<NSString *> *msEQPresetNames(void) {
+    return @[@"Flat", @"Bass Boost", @"Treble Boost", @"Vocal", @"Loudness", @"Late Night"];
+}
+static NSArray<NSNumber *> *msEQPresetGains(NSString *name) {
+    static NSDictionary *builtIn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        builtIn = @{
+            @"Flat": @[@0, @0, @0, @0, @0, @0, @0, @0, @0, @0],
+            @"Bass Boost": @[@6, @5, @4, @2, @0, @0, @0, @0, @0, @0],
+            @"Treble Boost": @[@0, @0, @0, @0, @0, @1, @2, @4, @5, @6],
+            @"Vocal": @[@-2, @-2, @-1, @0, @2, @4, @4, @2, @0, @-1],
+            @"Loudness": @[@6, @4, @1, @0, @-1, @-1, @0, @1, @4, @5],
+            @"Late Night": @[@-6, @-4, @-2, @0, @1, @2, @2, @1, @0, @-1],
+        };
+    });
+    id g = builtIn[name];
+    if (!g) {
+        NSDictionary *user = [msPref(@"EQUserPresets") isKindOfClass:NSDictionary.class] ? msPref(@"EQUserPresets") : nil;
+        g = user[name];
+    }
+    return [g isKindOfClass:NSArray.class] && [g count] == MXEQ_BANDS_SB ? g : nil;
+}
+
+// SpringBoard's copy of the settings (prefs are written behind it, so a slider drag stays cheap)
+static NSMutableDictionary *msEQCurves; // slot -> NSMutableArray of 10 NSNumber (dB)
+static NSMutableDictionary *msEQNames;  // slot -> preset name, or absent when edited by hand
+static void msEQLoadCurves(void) {
+    if (msEQCurves) return;
+    msEQCurves = [NSMutableDictionary dictionary];
+    msEQNames = [NSMutableDictionary dictionary];
+    NSDictionary *saved = [msPref(@"EQCurves") isKindOfClass:NSDictionary.class] ? msPref(@"EQCurves") : @{};
+    NSDictionary *names = [msPref(@"EQPresetNames") isKindOfClass:NSDictionary.class] ? msPref(@"EQPresetNames") : @{};
+    for (NSString *slot in MSEQClasses) {
+        NSMutableArray *g = [NSMutableArray array];
+        NSArray *a = [saved[slot] isKindOfClass:NSArray.class] ? saved[slot] : @[];
+        for (int b = 0; b < MXEQ_BANDS_SB; b++) {
+            id v = b < (int)a.count ? a[b] : nil;
+            float x = [v respondsToSelector:@selector(floatValue)] ? [v floatValue] : 0;
+            [g addObject:@(isfinite(x) ? fminf(fmaxf(roundf(x * 2) / 2, -12), 12) : 0)];
+        }
+        msEQCurves[slot] = g;
+        if ([names[slot] isKindOfClass:NSString.class]) msEQNames[slot] = names[slot];
+    }
+}
+static NSArray<NSNumber *> *msEQGains(NSString *slot) { msEQLoadCurves(); return [msEQCurves[slot] copy]; }
+static NSString *msEQName(NSString *slot) {
+    msEQLoadCurves();
+    if (msEQNames[slot]) return msEQNames[slot];
+    for (NSNumber *g in msEQCurves[slot]) if (fabsf(g.floatValue) > 0.01f) return @"Custom";
+    return @"Flat";
+}
+static float msEQAutoPre(NSArray<NSNumber *> *g) {
+    float top = 0;
+    for (NSNumber *x in g) top = fmaxf(top, x.floatValue);
+    return top > 0 ? -top : 0.0f;
+}
+static float msEQPreamp(NSArray<NSNumber *> *g) {
+    id a = msPref(@"EQPreampAuto");
+    BOOL autoPre = ![a respondsToSelector:@selector(boolValue)] || [a boolValue];
+    if (autoPre) return msEQAutoPre(g);
+    id p = msPref(@"EQPreamp");
+    return [p respondsToSelector:@selector(floatValue)] ? fminf(fmaxf([p floatValue], -12), 0) : 0;
+}
+
+// eq.plist for the audio part. Written when it changes; the audio part applies it at once.
+static void msWriteEQPlist(void) {
+    if (!msEQSupported()) return;
+    NSMutableArray *curves = [NSMutableArray array];
+    for (NSUInteger c = 0; c < 3; c++) {
+        NSArray *g = msEQGains(msEQSlot(c));
+        [curves addObject:@{@"gains": g, @"pre": @(msEQPreamp(g))}];
+    }
+    NSDictionary *next = @{@"on": @(msEQOn()), @"route": @(msEQRouteClass()), @"curves": curves};
+    static NSDictionary *last;
+    if ([next isEqualToDictionary:last]) return;
+    if ([next writeToFile:[msAudioDir() stringByAppendingPathComponent:@"eq.plist"] atomically:YES]) {
+        if (![next[@"on"] isEqual:last[@"on"]] || ![next[@"route"] isEqual:last[@"route"]])
+            mslog(@"EQ %@, output %@", msEQOn() ? @"on" : @"off", msEQClassName(msEQRouteClass()));
+        last = next;
+        notify_post(MSEQNOTE);
+    }
+}
+// Saving to prefs (not on every slider step): curves and names
+static void msEQSave(void) {
+    static BOOL pending;
+    if (pending) return;
+    pending = YES;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        pending = NO;
+        CFPreferencesSetAppValue(CFSTR("EQCurves"), (__bridge CFPropertyListRef)[msEQCurves copy], CFSTR("com.goldenappleguy.mixer"));
+        CFPreferencesSetAppValue(CFSTR("EQPresetNames"), (__bridge CFPropertyListRef)[msEQNames copy], CFSTR("com.goldenappleguy.mixer"));
+        CFPreferencesAppSynchronize(CFSTR("com.goldenappleguy.mixer"));
+        msReloadPrefs();
+    });
+}
+// Changes to the curve of the output in use (or the shared one)
+static void msEQSetBand(NSString *slot, NSUInteger band, float dB) {
+    msEQLoadCurves();
+    if (band >= MXEQ_BANDS_SB || !msEQCurves[slot]) return;
+    msEQCurves[slot][band] = @(fminf(fmaxf(roundf(dB * 2) / 2, -12), 12));
+    [msEQNames removeObjectForKey:slot];
+    msWriteEQPlist();
+    msEQSave();
+}
+static BOOL msEQApplyPreset(NSString *slot, NSString *name) {
+    NSArray *g = msEQPresetGains(name);
+    msEQLoadCurves();
+    if (!g || !msEQCurves[slot]) return NO;
+    msEQCurves[slot] = [g mutableCopy];
+    msEQNames[slot] = name;
+    msWriteEQPlist();
+    msEQSave();
+    return YES;
 }
 
 // Volume sliders above 100%: a buzz when a drag enters the 100% zone, and the value sticks to 100% inside it
@@ -1875,6 +2140,9 @@ static void msAddUnityNotch(UISlider *s) {
 #define MSOUTFILE "/var/mobile/Library/Caches/com.apple.audiomxd/outputs.plist"
 #define MSOUTREADY "/var/mobile/Library/Caches/com.apple.audiomxd/outputs.ready"
 #define MSOUTNOTE "com.goldenappleguy.mixer.audio.outputs"
+// each app's microphone with Bluetooth headphones, read by the audio part: { bundle ID: "phone" | "headset" };
+// apps not in it follow Settings > Use iPhone Microphone (PhoneMic)
+#define MSMICFILE "/var/mobile/Library/Caches/com.apple.audiomxd/mics.plist"
 static NSString *const MSAppOutputsChanged = @"MSAppOutputsChanged";
 static BOOL msMultiOutput(void) {
     // the audiomxd part says per-app output works on this iOS (it writes the file once its hooks are in)
@@ -1883,7 +2151,53 @@ static BOOL msMultiOutput(void) {
 // The iPhone Speaker volume (Output Volume modules) lives in notify state, which a reboot clears: until Control
 // Center loads a module the speaker would play at full level. Sent again here from the modules' saved setting.
 #define MSSPKVOL "com.goldenappleguy.mixer.speaker.volume"
-// An app's own volume slider can set the speaker volume too (app/Tweak.x): saved like the modules do.
+// The level is iOS's own media volume for the built-in speaker, the one the speaker uses with nothing connected: apps
+// Mixer sends to the iPhone Speaker play at it, so a 0 saved there (turned down on the speaker some time) silenced them
+// whatever Mixer's slider said. So the slider sets that volume (iOS 17: AVSystemController's ...ForRoute... calls,
+// which reach a route that isn't the current one), and MSSPKIOS tells the audio part to put no gain of its own on top.
+#define MSSPKIOS "com.goldenappleguy.mixer.speaker.ioslevel" // state 1: iOS's speaker volume carries the level
+static id msSystemController(void) {
+    Class k = NSClassFromString(@"AVSystemController");
+    SEL s = NSSelectorFromString(@"sharedAVSystemController");
+    return [k respondsToSelector:s] ? ((id (*)(id, SEL))objc_msgSend)(k, s) : nil;
+}
+static BOOL msIOSSpeakerVolume(float *out) {
+    id c = msSystemController();
+    SEL g = NSSelectorFromString(@"getVolumeForRoute:forCategory:mode:route:deviceIdentifier:andRouteSubtype:");
+    if (![c respondsToSelector:g]) return NO;
+    float v = -1;
+    BOOL ok = ((BOOL (*)(id, SEL, float *, NSString *, NSString *, NSString *, NSString *, NSString *))objc_msgSend)(
+        c, g, &v, @"Audio/Video", @"Default", @"Speaker", @"Speaker", nil);
+    if (!ok || !(v >= 0 && v <= 1)) return NO;
+    *out = v;
+    return YES;
+}
+static void msSetIOSLevelFlag(BOOL on) {
+    static int tok;
+    if (!tok && notify_register_check(MSSPKIOS, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
+    uint64_t cur = 0;
+    notify_get_state(tok, &cur);
+    if ((cur == 1) == on) return;
+    notify_set_state(tok, on ? 1 : 0);
+    notify_post(MSSPKIOS);
+}
+// iOS's speaker volume to v; YES once iOS holds it (then the audio part's own gain stays at 1)
+static BOOL msApplyIOSSpeakerVolume(float v) {
+    float cur;
+    if (!msIOSSpeakerVolume(&cur)) return NO;
+    if (fabsf(cur - v) >= 0.002f) {
+        id c = msSystemController();
+        SEL s = NSSelectorFromString(@"setVolumeForRouteTo:forCategory:mode:route:deviceIdentifier:andRouteSubtype:");
+        ((BOOL (*)(id, SEL, float, NSString *, NSString *, NSString *, NSString *, NSString *))objc_msgSend)(
+            c, s, v, @"Audio/Video", @"Default", @"Speaker", @"Speaker", nil);
+        if (!msIOSSpeakerVolume(&cur) || fabsf(cur - v) >= 0.01f) {
+            mslog(@"OUTPUT speaker volume: iOS kept %.0f%% (asked %.0f%%)", cur * 100, v * 100);
+            return NO;
+        }
+    }
+    return YES;
+}
+// Every speaker volume change comes through here: the modules, the volume buttons, an app's own slider (app/Tweak.x)
 static void msWatchSpeakerVolume(void) {
     static int tok;
     if (tok) return;
@@ -1891,15 +2205,61 @@ static void msWatchSpeakerVolume(void) {
         uint64_t cur = 0;
         notify_get_state(t, &cur);
         if (!cur) return;
-        NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@"com.goldenappleguy.mixer.outputvolume"];
         float v = fminf((cur - 1) / 1000.0f, 1);
+        if (msMultiOutput() && msRouteIsBuiltIn()) msApplyIOSSpeakerVolume(v); // with another output, iOS's stays at 100%
+        NSUserDefaults *d = [[NSUserDefaults alloc] initWithSuiteName:@"com.goldenappleguy.mixer.outputvolume"];
         id old = [d objectForKey:@"speakerVolume"];
         if ([old isKindOfClass:NSNumber.class] && fabsf([old floatValue] - v) < 0.0005f) return;
         [d setFloat:v forKey:@"speakerVolume"];
     });
 }
+// iOS's speaker volume changed outside Mixer (the buttons with nothing connected): take it as the level, so the next
+// change from Mixer doesn't jump back. At launch and when the phone's output changes.
+static void msAdoptIOSSpeakerVolume(void) {
+    float v;
+    if (!msMultiOutput() || !msRouteIsBuiltIn() || !msIOSSpeakerVolume(&v)) return;
+    static int tok;
+    if (!tok && notify_register_check(MSSPKVOL, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
+    uint64_t cur = 0;
+    notify_get_state(tok, &cur);
+    uint64_t want = (uint64_t)lroundf(fminf(fmaxf(v, 0), 1) * 1000) + 1;
+    if (cur && llabs((long long)cur - (long long)want) <= 2) return;
+    notify_set_state(tok, want);
+    notify_post(MSSPKVOL); // the watcher saves it and sets the flag; the modules and app sliders follow
+    notify_post("com.goldenappleguy.mixer.outputvolume.changed");
+    mslog(@"OUTPUT speaker volume follows iOS: %.0f%%", v * 100);
+}
+// iOS applies its speaker volume only when the speaker output starts, not while another output is in use (a change then
+// never reaches the sound; a 0 saved on the speaker silenced apps sent there). So with another output in use, iOS's
+// speaker volume is held at 100% and Mixer's audio part turns the speaker down to Mixer's level; on the speaker
+// itself, iOS's volume is the level (set from it, and taken from it when the buttons change it).
+static float msSpeakerLevel(void);
+static CFAbsoluteTime msLastRouteChange; // main thread
+static BOOL msAnyAppOnSpeaker(void) {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE];
+    for (id v in d.allValues) if ([v isEqual:@"speaker"]) return YES;
+    return NO;
+}
+static void msSyncIOSSpeaker(void) {
+    if (!msMultiOutput()) return;
+    msSetIOSLevelFlag(NO); // the audio part's own gain always applies on the speaker output
+    // held at 100% only while an app is sent to the speaker: otherwise iOS keeps Mixer's level, so the speaker never
+    // comes back at full volume without Mixer there to turn it down (removed, or not running)
+    if (msRouteIsBuiltIn() || !msAnyAppOnSpeaker()) {
+        float v = msSpeakerLevel();
+        if (v >= 0) msApplyIOSSpeakerVolume(v);
+    } else if (msApplyIOSSpeakerVolume(1.0f)) mslog(@"OUTPUT iOS speaker volume held at 100%% (Mixer sets the level)");
+}
+static float msSpeakerLevel(void) {
+    static int tok;
+    if (!tok && notify_register_check(MSSPKVOL, &tok) != NOTIFY_STATUS_OK) { tok = 0; return -1; }
+    uint64_t cur = 0;
+    notify_get_state(tok, &cur);
+    return cur ? fminf((cur - 1) / 1000.0f, 1) : -1;
+}
 static void msRestoreSpeakerVolume(void) {
     msWatchSpeakerVolume();
+    msAdoptIOSSpeakerVolume(); // on the speaker, iOS's own value wins (changed while Mixer wasn't running)
     static int tok; // kept registered: notifyd keeps a name's state only while someone is
     if (!tok && notify_register_check(MSSPKVOL, &tok) != NOTIFY_STATUS_OK) { tok = 0; return; }
     uint64_t cur = 0;
@@ -1910,6 +2270,7 @@ static void msRestoreSpeakerVolume(void) {
         notify_post(MSSPKVOL);
         mslog(@"OUTPUT speaker volume restored to %.0f%%", [v floatValue] * 100);
     }
+    msSyncIOSSpeaker();
 }
 // ---- volume buttons with two outputs (iOS 17+, Settings > Volume Buttons). While the phone's output is headphones (or a
 // car, AirPlay), a press moves it and the iPhone Speaker by the same step, and Mixer's own volume display shows a slider for each
@@ -1936,7 +2297,18 @@ static void msSetSpeakerVolume(float v) {
     notify_post(MSSPKVOL);
     notify_post(MSOVCHANGED); // the Output Volume modules follow
 }
+static id msSystemController(void);
+// The phone's output's media volume, asked of iOS's audio service. Not MPVolumeController's volumeValue: that takes the
+// level of any volume change iOS announces, and setting the iPhone Speaker's volume (Mixer's speaker level) is one,
+// so it would report the speaker's level as the phone's output's.
 static float msRouteVolume(void) {
+    id sc = msSystemController();
+    SEL g = NSSelectorFromString(@"getActiveCategoryVolume:andName:");
+    if ([sc respondsToSelector:g]) {
+        float v = -1; NSString *name = nil;
+        BOOL ok = ((BOOL (*)(id, SEL, float *, NSString **))objc_msgSend)(sc, g, &v, &name);
+        if (ok && v >= 0 && v <= 1) return v;
+    }
     id c = msVolumeController();
     SEL s = NSSelectorFromString(@"volumeValue");
     return [c respondsToSelector:s] ? ((float (*)(id, SEL))objc_msgSend)(c, s) : AVAudioSession.sharedInstance.outputVolume;
@@ -1961,11 +2333,16 @@ static BOOL msTwoOutputs(void) {
 
 // the display: a panel under the status bar, one row per output (symbol + slider), gone 2 s after the last change.
 // Its window only takes touches on the panel; the sliders can be dragged.
+static void msSetAppOutput(NSString *app, NSString *output);
+#define MSOutSide 34.0 // an app pill's output button
+#define MSOutGap 8.0
 @interface MSVolumeWindow : UIWindow
 @end
 @implementation MSVolumeWindow
 - (UIView *)hitTest:(CGPoint)p withEvent:(UIEvent *)e {
     UIView *v = [super hitTest:p withEvent:e];
+    // the pills' plain panel (room around the pills and output buttons) passes touches to the app behind it
+    if (v.class == UIView.class && v.superview == self.rootViewController.view) return nil;
     return v == self || v == self.rootViewController.view ? nil : v;
 }
 // never the key window: SpringBoard's volume button recognizers follow the key window
@@ -1987,6 +2364,8 @@ static NSUInteger msPressRun;
 - (void)hideNow;
 - (BOOL)isShowing;
 - (void)layoutPills;
+- (void)placeIcons;
+- (void)refreshAppOutputs;
 @end
 // the display's root: shown on the lock screen too (UIKit hides a controller's views there unless it says YES)
 @interface MSVolumeRootController : UIViewController
@@ -1997,6 +2376,7 @@ static NSUInteger msPressRun;
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     [[MSVolumeHUD shared] layoutPills];
+    [[MSVolumeHUD shared] placeIcons];
 }
 @end
 static float msControlValue(UIControl *c) { return [c respondsToSelector:@selector(value)] ? ((float (*)(id, SEL))objc_msgSend)(c, @selector(value)) : 0; }
@@ -2011,6 +2391,7 @@ static void msControlSetNow(UIControl *c, float v) {
 // trailed the presses), and its fill ignores UIView animations.
 @interface MSSliderEaser : NSObject
 + (void)ease:(UIControl *)c to:(float)v;
++ (void)glide:(UIControl *)c to:(float)v over:(double)secs;
 @end
 @implementation MSSliderEaser {
     CADisplayLink *_link;
@@ -2018,17 +2399,22 @@ static void msControlSetNow(UIControl *c, float v) {
     NSMapTable<UIControl *, NSMutableArray<NSNumber *> *> *_runs; // control -> [position, velocity, target]
 }
 + (instancetype)shared { static MSSliderEaser *e; static dispatch_once_t once; dispatch_once(&once, ^{ e = [MSSliderEaser new]; }); return e; }
-+ (void)ease:(UIControl *)c to:(float)v { [[self shared] ease:c to:v]; }
-- (void)ease:(UIControl *)c to:(float)v {
++ (void)ease:(UIControl *)c to:(float)v { [[self shared] ease:c to:v freq:24]; }
+// a steady glide that reaches v in secs: for a stream of changes that arrive a few times a second (an app's own
+// volume slider), so the control moves the whole time instead of jumping and stopping
++ (void)glide:(UIControl *)c to:(float)v over:(double)secs { [[self shared] ease:c to:v freq:-secs]; }
+- (void)ease:(UIControl *)c to:(float)v freq:(double)freq {
     if (!c) return;
     if (!_runs) _runs = [NSMapTable weakToStrongObjectsMapTable];
     NSMutableArray<NSNumber *> *r = [_runs objectForKey:c];
-    if (r) { r[2] = @(v); }
+    if (r) { r[2] = @(v); r[3] = @(freq); }
     else {
         float from = msControlValue(c);
         if (fabsf(from - v) < 0.001f) return;
-        [_runs setObject:[@[@(from), @0.0, @(v)] mutableCopy] forKey:c];
+        r = [@[@(from), @0.0, @(v), @(freq)] mutableCopy];
+        [_runs setObject:r forKey:c];
     }
+    if (freq < 0) r[1] = @((v - r[0].doubleValue) / MAX(-freq, 0.016)); // glide: the speed that arrives on time
     if (!_link) {
         _link = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
         [_link addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
@@ -2040,14 +2426,26 @@ static void msControlSetNow(UIControl *c, float v) {
     CFTimeInterval now = CACurrentMediaTime();
     double dt = MIN(MAX(now - _last, 0.001), 1.0 / 30); // a dropped frame doesn't jump
     _last = now;
-    const double w = 24; // spring frequency: critically damped, settles in about 0.25 s
     NSMutableArray *done = [NSMutableArray array];
     for (UIControl *c in _runs) {
         NSMutableArray<NSNumber *> *r = [_runs objectForKey:c];
+        const double w = r[3].doubleValue; // spring frequency, critically damped: 24 settles in about 0.25 s
+        if (w < 0) { // glide: steady speed, stops on the target
+            double x = r[0].doubleValue, vel = r[1].doubleValue, target = r[2].doubleValue;
+            double nx = x + vel * dt;
+            if (vel == 0 || (vel > 0 ? nx >= target : nx <= target)) { nx = target; [done addObject:c]; }
+            r[0] = @(nx);
+            if (!c.isTracking) msControlSetNow(c, (float)nx);
+            else [done addObject:c];
+            continue;
+        }
         double x = r[0].doubleValue, vel = r[1].doubleValue, target = r[2].doubleValue;
-        double acc = w * w * (target - x) - 2 * w * vel;
-        vel += acc * dt;
-        x += vel * dt;
+        for (double left = dt; left > 1e-6; left -= 1.0 / 240) { // small steps: a stiff spring stays stable at 30 fps
+            double h = MIN(left, 1.0 / 240);
+            double acc = w * w * (target - x) - 2 * w * vel;
+            vel += acc * h;
+            x += vel * h;
+        }
         if (fabs(target - x) < 0.001 && fabs(vel) < 0.01) { x = target; [done addObject:c]; }
         r[0] = @(x); r[1] = @(vel);
         if (!c.isTracking) msControlSetNow(c, (float)x);
@@ -2071,6 +2469,14 @@ static void msControlSetValue(UIControl *c, float v, BOOL animated) {
     NSTimer *_hide;
     id _pillSettings; // SpringBoard's SBElasticHUDSettings, when the pills are SpringBoard's
     BOOL _pillsWide;
+    BOOL _followsVolume;
+    CFTimeInterval _lastOutsideAt; // the last outside change that moved the pill
+    // one pill per app playing (its volume, as in the mixer), after the two outputs' pills
+    NSMutableArray<UIControl *> *_apps;
+    NSArray<NSDictionary *> *_appRows;
+    float _appTop;      // the apps' highest level (100%, or 150/200% with Volume Boost): a pill's full length
+    BOOL _appAtSnap;    // the dragged app pill is held at 100%
+    NSMutableArray<UIButton *> *_appOuts; // under each app pill (beside it sideways): where it plays, a tap switches
 }
 + (instancetype)shared { static MSVolumeHUD *h; static dispatch_once_t once; dispatch_once(&once, ^{ h = [MSVolumeHUD new]; }); return h; }
 - (void)watch:(UIControl *)c action:(SEL)action {
@@ -2128,22 +2534,30 @@ static void msControlSetValue(UIControl *c, float v, BOOL animated) {
         w = [self setting:@"portraitState1Width" from:st]; h = [self setting:@"portraitState1Height" from:st];
         frac = [self setting:@"portraitCornerRadiusFraction" from:st];
         double x = [self setting:@"onscreenLeadingMargin" from:st], cy = [self setting:@"volumeButtonsCenterY" from:st];
-        _panel.frame = CGRectMake(x, cy - h / 2, w * 2 + 10, h);
+        NSUInteger n = 2 + _apps.count;
+        _panel.frame = CGRectMake(x, cy - h / 2, w * n + 10 * (n - 1), h + (_appOuts.count ? MSOutGap + MSOutSide : 0));
     } else {
         w = [self setting:@"landscapeState1Width" from:st]; h = [self setting:@"landscapeState1Height" from:st];
         frac = [self setting:@"landscapeCornerRadiusFraction" from:st];
         if (w < 40 || h < 10) { w = [self setting:@"portraitState1Height" from:st]; h = [self setting:@"portraitState1Width" from:st]; }
         if (w < h) { double t = w; w = h; h = t; } // lying down
         double top = MAX([self setting:@"onscreenTopMargin" from:st], root.safeAreaInsets.top);
-        _panel.frame = CGRectMake((b.width - w) / 2, top, w, h * 2 + 10);
+        NSUInteger n = 2 + _apps.count;
+        _panel.frame = CGRectMake((b.width - w) / 2, top, w + (_appOuts.count ? MSOutGap + MSOutSide : 0), h * n + 10 * (n - 1));
     }
-    NSArray *pills = @[_route, _speaker];
+    NSMutableArray *pills = [NSMutableArray arrayWithObjects:_route, _speaker, nil];
+    if (_apps.count) [pills addObjectsFromArray:_apps];
     for (NSUInteger i = 0; i < pills.count; i++) {
         UIControl *s = pills[i];
         s.frame = wide ? CGRectMake(0, i * (h + 10), w, h) : CGRectMake(i * (w + 10), 0, w, h);
         if ([s respondsToSelector:@selector(setAxis:)]) ((void (*)(id, SEL, long long))objc_msgSend)(s, @selector(setAxis:), wide ? 1 : 2);
         if ([s respondsToSelector:@selector(setContinuousSliderCornerRadius:)] && frac > 0)
             ((void (*)(id, SEL, double))objc_msgSend)(s, @selector(setContinuousSliderCornerRadius:), MIN(w, h) * frac);
+    }
+    for (NSUInteger i = 0; i < _appOuts.count && i < _apps.count; i++) {
+        CGRect f = _apps[i].frame;
+        _appOuts[i].frame = wide ? CGRectMake(CGRectGetMaxX(f) + MSOutGap, CGRectGetMidY(f) - MSOutSide / 2, MSOutSide, MSOutSide)
+                                 : CGRectMake(CGRectGetMidX(f) - MSOutSide / 2, CGRectGetMaxY(f) + MSOutGap, MSOutSide, MSOutSide);
     }
 }
 - (void)buildPanelIn:(UIView *)root {
@@ -2189,7 +2603,28 @@ static void msControlSetValue(UIControl *c, float v, BOOL animated) {
         [rows.trailingAnchor constraintEqualToAnchor:panel.contentView.trailingAnchor constant:-18],
     ]];
 }
+// The phone's output volume changed somewhere else while the pills show (an app's own slider, Control Center):
+// the pill follows. Changes from a press are the press's own (its target may lead iOS's value): left alone.
+- (void)systemVolumeChanged:(NSNotification *)n {
+    if (!NSThread.isMainThread) { dispatch_async(dispatch_get_main_queue(), ^{ [self systemVolumeChanged:n]; }); return; }
+    if (![self isShowing] || [self anyTracking] || CACurrentMediaTime() - msLastPressAt < 0.6) return;
+    NSString *cat = n.userInfo[@"AVSystemController_AudioCategoryNotificationParameter"];
+    if ([cat isKindOfClass:NSString.class] && ![cat hasPrefix:@"Audio/Video"]) return; // the ringer, a call
+    float v = msRouteVolume(); // the notification carries no level on iOS 17 (and comes twice): read it
+    if (fabsf(v - msControlValue(_route)) < 0.004f) return;
+    msPressRouteTarget = v;
+    // iOS sends these about every 0.11 s during a drag, so the pill glides over the time since the last one
+    CFTimeInterval now = CACurrentMediaTime(), gap = now - _lastOutsideAt;
+    _lastOutsideAt = now;
+    [MSSliderEaser glide:_route to:v over:(gap > 0.03 && gap < 0.3) ? gap : 0.12];
+    [self armHide];
+}
 - (void)build {
+    if (!_followsVolume) {
+        _followsVolume = YES;
+        for (NSString *name in @[@"AVSystemController_SystemVolumeDidChangeNotification", @"SystemVolumeDidChange"])
+            [NSNotificationCenter.defaultCenter addObserver:self selector:@selector(systemVolumeChanged:) name:name object:nil];
+    }
     // the phone's own screen: a CarPlay scene is a window scene too, and can be the active one in a car
     UIWindowScene *scene = nil;
     for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
@@ -2215,9 +2650,12 @@ static void msControlSetValue(UIControl *c, float v, BOOL animated) {
         [_hide invalidate];
         _window.hidden = YES;
         _window = nil; _panel = nil; _route = _speaker = nil; _routeIcon = nil; _routeGlyph = nil; _pillSettings = nil;
+        _apps = nil; _appRows = nil;
     }
     if (!_window) [self build];
+    [self syncApps];
     [self layoutPills];
+    [self placeIcons];
     NSString *glyph = msRouteSymbol();
     if (![glyph isEqualToString:_routeGlyph]) {
         _routeGlyph = glyph;
@@ -2243,12 +2681,172 @@ static void msControlSetValue(UIControl *c, float v, BOOL animated) {
     [self armHide];
 }
 - (BOOL)isShowing { return _window && !_window.hidden && _panel.alpha > 0; }
+- (BOOL)anyTracking {
+    if (_route.isTracking || _speaker.isTracking) return YES;
+    for (UIControl *c in _apps) if (c.isTracking) return YES;
+    return NO;
+}
+// An app's icon for its pill's glyph: rounded, at the glyph's size, drawn as is (not tinted like a symbol)
+static UIImage *msPillIcon(NSString *bundle) {
+    if (!bundle.length || [bundle isEqualToString:@"com.apple.WebKit.GPU"]) bundle = @"com.apple.mobilesafari";
+    SEL sel = NSSelectorFromString(@"_applicationIconImageForBundleIdentifier:format:scale:");
+    UIImage *icon = [UIImage respondsToSelector:sel] ? ((UIImage *(*)(id, SEL, NSString *, int, CGFloat))objc_msgSend)(UIImage.class, sel, bundle, 2, UIScreen.mainScreen.scale) : nil;
+    if (!icon) return [UIImage systemImageNamed:@"app"];
+    CGFloat side = 22;
+    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithSize:CGSizeMake(side, side)];
+    UIImage *img = [r imageWithActions:^(UIGraphicsImageRendererContext *ctx) {
+        [[UIBezierPath bezierPathWithRoundedRect:CGRectMake(0, 0, side, side) cornerRadius:side * 0.225] addClip];
+        [icon drawInRect:CGRectMake(0, 0, side, side)];
+    }];
+    return [img imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+}
+// The apps playing now get a pill each (pills only, not the fallback panel); a new set of apps rebuilds them. Each
+// pill shows the app's volume as a share of the highest level, like the mixer's slider.
+- (void)syncApps {
+    if (!_pillSettings || !_panel) return;
+    NSArray<NSDictionary *> *rows = msPlayingVolumeApps();
+    // as many as fit beside the two output pills: 3 upright, 2 sideways (playing apps come first)
+    CGSize sz = _panel.superview.bounds.size;
+    NSUInteger cap = sz.width > sz.height ? 2 : 3;
+    if (rows.count > cap) rows = [rows subarrayWithRange:NSMakeRange(0, cap)];
+    _appTop = (float)msVolumeTop();
+    NSArray *ids = [rows valueForKey:@"id"], *had = [_appRows valueForKey:@"id"] ?: @[];
+    if (![ids isEqualToArray:had]) {
+        for (UIControl *c in _apps) [c removeFromSuperview];
+        for (UIButton *b in _appOuts) [b removeFromSuperview];
+        _apps = [NSMutableArray array];
+        _appOuts = msMultiOutput() ? [NSMutableArray array] : nil; // per-app output works here (iOS 17+)
+        Class pill = NSClassFromString(@"SBElasticSliderView");
+        CGRect f = _route.bounds;
+        for (NSDictionary *row in rows) {
+            UIControl *c = [[pill alloc] initWithFrame:f];
+            // iOS cuts a pill's glyph out of the pill (destOut), so a coloured icon came out grey. The pill gets a clear
+            // glyph of the icon's size (it still places it, and nothing is cut out); the icon goes beside it in the same
+            // view, so it moves with the pill when it stretches (placeIcons)
+            UIImage *icon = msPillIcon(row[@"id"]);
+            UIImage *clear = [[[UIGraphicsImageRenderer alloc] initWithSize:icon.size] imageWithActions:^(UIGraphicsImageRendererContext *ctx) {}];
+            clear = [clear imageWithRenderingMode:UIImageRenderingModeAlwaysOriginal];
+            if ([c respondsToSelector:@selector(setGlyphImage:)]) ((void (*)(id, SEL, id))objc_msgSend)(c, @selector(setGlyphImage:), clear);
+            UIImageView *iv = [[UIImageView alloc] initWithImage:icon];
+            iv.userInteractionEnabled = NO;
+            iv.tag = 0x4d53; // 'MS'
+            objc_setAssociatedObject(c, "msGlyph", clear, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(c, "msIcon", iv, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            c.accessibilityLabel = [NSString stringWithFormat:@"%@ Volume", msNameOf(row[@"id"]) ?: row[@"id"]];
+            [self watch:c action:@selector(appMoved:)];
+            [_panel addSubview:c];
+            [_apps addObject:c];
+            if (_appOuts) {
+                UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+                b.backgroundColor = [UIColor colorWithWhite:0.12 alpha:0.85];
+                b.layer.cornerRadius = MSOutSide / 2;
+                b.tintColor = UIColor.whiteColor;
+                [b addTarget:self action:@selector(appOutputTapped:) forControlEvents:UIControlEventTouchUpInside];
+                [_panel addSubview:b];
+                [_appOuts addObject:b];
+            }
+        }
+        _panel.frame = CGRectZero; // laid out again for the new count
+    }
+    _appRows = rows;
+    [self refreshAppOutputs];
+    for (NSUInteger i = 0; i < _apps.count && i < rows.count; i++) {
+        UIControl *c = _apps[i];
+        if (c.isTracking) continue;
+        msControlSetValue(c, [rows[i][@"volume"] floatValue] / MAX(_appTop, 0.01f), !_window.hidden);
+    }
+}
+// The pill's glyph view: the image view showing the icon we gave it (found once it's laid out)
+static UIImageView *msGlyphView(UIView *v, UIImage *img) {
+    for (UIView *sub in v.subviews) {
+        if (sub.tag == 0x4d53) continue;
+        if ([sub isKindOfClass:UIImageView.class] && ((UIImageView *)sub).image == img) return (UIImageView *)sub;
+        UIImageView *f = msGlyphView(sub, img);
+        if (f) return f;
+    }
+    return nil;
+}
+- (void)placeIcons {
+    static BOOL told;
+    for (UIControl *c in _apps) {
+        UIImageView *iv = objc_getAssociatedObject(c, "msIcon");
+        UIImage *clear = objc_getAssociatedObject(c, "msGlyph");
+        if (![iv isKindOfClass:UIImageView.class]) continue;
+        [c layoutIfNeeded];
+        UIImageView *g = msGlyphView(c, clear);
+        if (!g || CGRectIsEmpty(g.bounds) || !g.superview) { iv.hidden = YES; continue; }
+        if (!told) {
+            told = YES;
+            NSMutableString *chain = [NSMutableString string];
+            for (UIView *v = g; v && v != c; v = v.superview)
+                [chain appendFormat:@" %@(a%.2f%@)", NSStringFromClass(v.class), v.alpha, v.layer.compositingFilter ? [NSString stringWithFormat:@" %@", v.layer.compositingFilter] : @""];
+            mslog(@"VOLUME app pill glyph:%@", chain);
+        }
+        if (iv.superview != g.superview) [g.superview addSubview:iv];
+        iv.frame = g.frame;
+        iv.autoresizingMask = g.autoresizingMask;
+        iv.hidden = NO;
+        [g.superview bringSubviewToFront:iv];
+    }
+}
+// The output button's glyph: the iPhone when the app is set to the speaker, else the phone's output's own kind
+- (void)refreshAppOutputs {
+    if (!_appOuts.count) return;
+    NSDictionary *outs = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] ?: @{};
+    NSString *type = msRoutePort().portType;
+    NSString *route = msRouteIsAirPlay() ? @"airplayaudio"
+        : [type isEqualToString:AVAudioSessionPortCarAudio] ? @"car.fill"
+        : ([type isEqualToString:AVAudioSessionPortBluetoothA2DP] || [type isEqualToString:AVAudioSessionPortBluetoothHFP] ||
+           [type isEqualToString:AVAudioSessionPortBluetoothLE] || [type isEqualToString:AVAudioSessionPortHeadphones]) ? @"headphones"
+        : @"hifispeaker.fill";
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:14 weight:UIImageSymbolWeightSemibold];
+    for (NSUInteger i = 0; i < _appOuts.count && i < _appRows.count; i++) {
+        NSString *app = _appRows[i][@"id"];
+        BOOL spk = [outs[app] isEqual:@"speaker"];
+        UIButton *b = _appOuts[i];
+        [b setImage:[UIImage systemImageNamed:spk ? @"iphone" : route withConfiguration:cfg] forState:UIControlStateNormal];
+        b.accessibilityLabel = [NSString stringWithFormat:@"%@ Output", msNameOf(app) ?: app];
+        b.accessibilityValue = spk ? @"iPhone Speaker" : @"Phone Output";
+    }
+}
+- (void)appOutputTapped:(UIButton *)b {
+    NSUInteger i = [_appOuts indexOfObject:b];
+    if (i == NSNotFound || i >= _appRows.count) return;
+    NSString *app = _appRows[i][@"id"];
+    NSDictionary *outs = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] ?: @{};
+    BOOL spk = [outs[app] isEqual:@"speaker"];
+    msSetAppOutput(app, spk ? nil : @"speaker");
+    [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+    [self refreshAppOutputs];
+    [self armHide];
+}
+- (void)appMoved:(UIControl *)c {
+    NSUInteger i = [_apps indexOfObject:c];
+    if (i == NSNotFound || i >= _appRows.count) return;
+    float frac = msControlValue(c), v = frac * _appTop;
+    // above 100% is possible: the pill catches 100% within 5% of its length, with a tap, and holds it until the finger
+    // is 8% away, so 100% is easy to land on and to leave
+    if (_appTop > 1.001f) {
+        float off = fabsf(frac - 1.0f / _appTop);
+        BOOL near = off < (_appAtSnap ? 0.08f : 0.05f);
+        if (near) {
+            v = 1.0f;
+            msControlSetNow(c, 1.0f / _appTop); // the pill shows it held there too
+            if (!_appAtSnap) {
+                _appAtSnap = YES;
+                [[[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight] impactOccurred];
+            }
+        } else _appAtSnap = NO;
+    }
+    mixerWriteVolumeKeys(_appRows[i][@"keys"], v);
+    [self armHide];
+}
 - (void)armHide {
     [_hide invalidate];
     _hide = [NSTimer scheduledTimerWithTimeInterval:2.0 target:self selector:@selector(hide) userInfo:nil repeats:NO];
 }
 - (void)hide {
-    if (_route.isTracking || _speaker.isTracking) { [self armHide]; return; }
+    if ([self anyTracking]) { [self armHide]; return; }
     [UIView animateWithDuration:0.25 animations:^{ self->_panel.alpha = 0; } completion:^(BOOL done) {
         if (self->_panel.alpha != 0) return;
         self->_window.hidden = YES;
@@ -2267,7 +2865,7 @@ static void msControlSetValue(UIControl *c, float v, BOOL animated) {
     if ([_stockHidden respondsToSelector:inv]) ((void (*)(id, SEL))objc_msgSend)(_stockHidden, inv);
     _stockHidden = nil;
 }
-- (void)touched { [_hide invalidate]; }
+- (void)touched { [_hide invalidate]; _appAtSnap = NO; }
 - (void)released { [self armHide]; }
 - (void)routeMoved {
     msPressRouteTarget = msControlValue(_route);
@@ -2459,6 +3057,7 @@ static void msSetAppOutput(NSString *app, NSString *output) {
     [d writeToFile:@MSOUTFILE atomically:YES];
     msPublishSpeakerApps();
     notify_post(MSOUTNOTE);
+    msSyncIOSSpeaker();
     mslog(@"OUTPUT %@ -> %@", app, output ?: @"phone output");
     [NSNotificationCenter.defaultCenter postNotificationName:MSAppOutputsChanged object:nil];
 }
@@ -2797,6 +3396,239 @@ static void msOpenAppByUser(NSString *b, UIView *from) {
 @interface NSObject (MSMediaBridgePlaying)
 + (BOOL)isPlaying:(NSString *)b;
 @end
+// ---- The equalizer panel: opened from the EQ button in Mixer Volumes' top row, over the mixer. Edits the curve of
+// the output in use (or the shared curve). Tag 999997 so the mixer's rebuild leaves it in place.
+static void msSetPref(NSString *key, id value);
+@interface MSEQPanel : UIView
+@property (nonatomic, strong) UISwitch *onSwitch;
+@property (nonatomic, strong) UILabel *outputLabel;
+@property (nonatomic, strong) UIButton *presetButton;
+@property (nonatomic, strong) NSMutableArray<UISlider *> *sliders;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *valueLabels;
+@property (nonatomic, copy) NSString *slot;
+@property (nonatomic, copy) void (^onClose)(void);
+- (void)reload;
+@end
+
+@implementation MSEQPanel {
+    id _routeObserver;
+    NSTimeInterval _lastCommit;
+    CGSize _built;
+}
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (!self) return nil;
+    self.tag = 999997;
+    self.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    self.backgroundColor = UIColor.clearColor;
+    UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+    blur.frame = self.bounds;
+    blur.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    blur.userInteractionEnabled = NO;
+    [self addSubview:blur];
+    __weak typeof(self) weakSelf = self;
+    _routeObserver = [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [weakSelf reload]; });
+    }];
+    return self;
+}
+- (void)dealloc { if (_routeObserver) [NSNotificationCenter.defaultCenter removeObserver:_routeObserver]; }
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    if (CGSizeEqualToSize(self.bounds.size, _built)) return;
+    _built = self.bounds.size;
+    [self build];
+}
+
+- (void)build {
+    for (UIView *v in [self.subviews copy]) if (![v isKindOfClass:UIVisualEffectView.class]) [v removeFromSuperview];
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    if (w < 100 || h < 120) return;
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(8, 10, 36, 32);
+    [close setImage:[UIImage systemImageNamed:@"chevron.left" withConfiguration:cfg] forState:UIControlStateNormal];
+    close.tintColor = UIColor.whiteColor;
+    close.accessibilityLabel = @"Back";
+    [close addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self addSubview:close];
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(48, 10, w - 48 - 70, 32)];
+    title.text = @"Equalizer";
+    title.textColor = UIColor.whiteColor;
+    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightSemibold];
+    [self addSubview:title];
+    self.onSwitch = [UISwitch new];
+    self.onSwitch.frame = CGRectMake(w - 12 - self.onSwitch.bounds.size.width, 11, self.onSwitch.bounds.size.width, self.onSwitch.bounds.size.height);
+    self.onSwitch.accessibilityLabel = @"Equalizer";
+    [self.onSwitch addTarget:self action:@selector(switchChanged:) forControlEvents:UIControlEventValueChanged];
+    [self addSubview:self.onSwitch];
+    self.outputLabel = [[UILabel alloc] initWithFrame:CGRectMake(16, 50, w * 0.5 - 16, 28)];
+    self.outputLabel.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    self.outputLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    self.outputLabel.adjustsFontSizeToFitWidth = YES;
+    [self addSubview:self.outputLabel];
+    self.presetButton = [UIButton buttonWithType:UIButtonTypeSystem];
+    self.presetButton.frame = CGRectMake(w * 0.5, 50, w * 0.5 - 12, 28);
+    self.presetButton.contentHorizontalAlignment = UIControlContentHorizontalAlignmentRight;
+    self.presetButton.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    self.presetButton.tintColor = UIColor.whiteColor;
+    self.presetButton.showsMenuAsPrimaryAction = YES;
+    self.presetButton.accessibilityLabel = @"Preset";
+    [self addSubview:self.presetButton];
+    // ten columns: value on top, vertical slider, frequency below
+    CGFloat top = 86, bottom = h - 12, colW = (w - 16) / MXEQ_BANDS_SB;
+    CGFloat sliderLen = MAX(60, bottom - top - 40);
+    UIView *cols = [[UIView alloc] initWithFrame:CGRectMake(8, top, w - 16, bottom - top)];
+    cols.autoresizingMask = UIViewAutoresizingNone;
+    [self addSubview:cols];
+    // a line at 0 dB behind the sliders
+    UIView *zero = [[UIView alloc] initWithFrame:CGRectMake(0, 18 + sliderLen / 2, cols.bounds.size.width, 1)];
+    zero.backgroundColor = [UIColor colorWithWhite:1 alpha:0.15];
+    [cols addSubview:zero];
+    NSArray *freqs = @[@"31", @"62", @"125", @"250", @"500", @"1k", @"2k", @"4k", @"8k", @"16k"];
+    self.sliders = [NSMutableArray array];
+    self.valueLabels = [NSMutableArray array];
+    for (int b = 0; b < MXEQ_BANDS_SB; b++) {
+        CGFloat cx = colW * (b + 0.5);
+        UILabel *val = [[UILabel alloc] initWithFrame:CGRectMake(cx - colW / 2, 0, colW, 16)];
+        val.textColor = [UIColor colorWithWhite:1 alpha:0.8];
+        val.font = [UIFont monospacedDigitSystemFontOfSize:10 weight:UIFontWeightMedium];
+        val.textAlignment = NSTextAlignmentCenter;
+        val.adjustsFontSizeToFitWidth = YES;
+        [cols addSubview:val];
+        [self.valueLabels addObject:val];
+        UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(0, 0, sliderLen, 28)];
+        sl.minimumValue = -12;
+        sl.maximumValue = 12;
+        [sl setMinimumTrackImage:msPillImage(4, 0.9, YES) forState:UIControlStateNormal];
+        [sl setMaximumTrackImage:msPillImage(4, 0.25, YES) forState:UIControlStateNormal];
+        [sl setThumbImage:msPillImage(18, 1.0, YES) forState:UIControlStateNormal];
+        sl.transform = CGAffineTransformMakeRotation(-M_PI_2);
+        sl.center = CGPointMake(cx, 18 + sliderLen / 2);
+        sl.tag = b;
+        sl.accessibilityLabel = [NSString stringWithFormat:@"%@ Hz", freqs[b]];
+        [sl addTarget:self action:@selector(bandChanged:) forControlEvents:UIControlEventValueChanged];
+        [sl addTarget:self action:@selector(bandDone:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+        UITapGestureRecognizer *dbl = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(bandDoubleTapped:)];
+        dbl.numberOfTapsRequired = 2;
+        [sl addGestureRecognizer:dbl];
+        [cols addSubview:sl];
+        [self.sliders addObject:sl];
+        UILabel *fl = [[UILabel alloc] initWithFrame:CGRectMake(cx - colW / 2, 18 + sliderLen + 4, colW, 14)];
+        fl.text = freqs[b];
+        fl.textColor = [UIColor colorWithWhite:1 alpha:0.6];
+        fl.font = [UIFont systemFontOfSize:10 weight:UIFontWeightMedium];
+        fl.textAlignment = NSTextAlignmentCenter;
+        [cols addSubview:fl];
+    }
+    [self reload];
+}
+
+- (void)reload {
+    if (!self.sliders.count) return;
+    NSUInteger cls = msEQRouteClass();
+    self.slot = msEQSlot(cls);
+    self.onSwitch.on = msEQOn();
+    self.outputLabel.text = msEQSameAll() ? @"All Outputs" : msEQClassName(cls);
+    NSArray<NSNumber *> *g = msEQGains(self.slot);
+    for (int b = 0; b < MXEQ_BANDS_SB && b < (int)g.count; b++) {
+        if (!self.sliders[b].tracking) self.sliders[b].value = g[b].floatValue;
+        self.valueLabels[b].text = [self dbText:g[b].floatValue];
+    }
+    [self.presetButton setTitle:[msEQName(self.slot) stringByAppendingString:@" ▾"] forState:UIControlStateNormal];
+    self.presetButton.menu = [self presetMenu];
+    for (UISlider *sl in self.sliders) sl.alpha = self.onSwitch.on ? 1.0 : 0.45;
+}
+- (NSString *)dbText:(float)v { return fabsf(v) < 0.05f ? @"0" : [NSString stringWithFormat:@"%+.*f", fmodf(fabsf(v), 1) > 0.01f ? 1 : 0, v]; }
+
+- (UIMenu *)presetMenu {
+    __weak typeof(self) weakSelf = self;
+    NSString *current = msEQName(self.slot);
+    NSMutableArray *builtIn = [NSMutableArray array];
+    for (NSString *name in msEQPresetNames()) {
+        UIAction *a = [UIAction actionWithTitle:name image:nil identifier:nil handler:^(UIAction *x) { [weakSelf choosePreset:name]; }];
+        if ([name isEqualToString:current]) a.state = UIMenuElementStateOn;
+        [builtIn addObject:a];
+    }
+    NSDictionary *user = [msPref(@"EQUserPresets") isKindOfClass:NSDictionary.class] ? msPref(@"EQUserPresets") : @{};
+    NSArray *userNames = [user.allKeys sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+    NSMutableArray *mine = [NSMutableArray array], *deletes = [NSMutableArray array];
+    for (NSString *name in userNames) {
+        UIAction *a = [UIAction actionWithTitle:name image:nil identifier:nil handler:^(UIAction *x) { [weakSelf choosePreset:name]; }];
+        if ([name isEqualToString:current]) a.state = UIMenuElementStateOn;
+        [mine addObject:a];
+        UIAction *d = [UIAction actionWithTitle:name image:nil identifier:nil handler:^(UIAction *x) { [weakSelf deletePreset:name]; }];
+        d.attributes = UIMenuElementAttributesDestructive;
+        [deletes addObject:d];
+    }
+    NSMutableArray *items = [NSMutableArray arrayWithObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:builtIn]];
+    if (mine.count) [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:mine]];
+    NSMutableArray *manage = [NSMutableArray array];
+    [manage addObject:[UIAction actionWithTitle:@"Save Curve" image:[UIImage systemImageNamed:@"plus"] identifier:nil handler:^(UIAction *x) { [weakSelf saveCurve]; }]];
+    if (deletes.count) [manage addObject:[UIMenu menuWithTitle:@"Delete Preset" image:[UIImage systemImageNamed:@"trash"] identifier:nil options:0 children:deletes]];
+    [items addObject:[UIMenu menuWithTitle:@"" image:nil identifier:nil options:UIMenuOptionsDisplayInline children:manage]];
+    return [UIMenu menuWithTitle:@"" children:items];
+}
+- (void)choosePreset:(NSString *)name {
+    msEQApplyPreset(self.slot, name);
+    if (!msEQOn()) { msSetPref(@"EQOff", @NO); msWriteEQPlist(); } // choosing a preset turns the EQ on
+    [self reload];
+}
+// saved as "Preset 1", "Preset 2"... (no typing in Control Center); its curve becomes the slot's preset
+- (void)saveCurve {
+    NSMutableDictionary *user = [[msPref(@"EQUserPresets") isKindOfClass:NSDictionary.class] ? msPref(@"EQUserPresets") : @{} mutableCopy];
+    NSString *name;
+    for (int n = 1; ; n++) { name = [NSString stringWithFormat:@"Preset %d", n]; if (!user[name]) break; }
+    user[name] = msEQGains(self.slot);
+    msSetPref(@"EQUserPresets", user);
+    msEQApplyPreset(self.slot, name);
+    [self reload];
+}
+- (void)deletePreset:(NSString *)name {
+    NSMutableDictionary *user = [[msPref(@"EQUserPresets") isKindOfClass:NSDictionary.class] ? msPref(@"EQUserPresets") : @{} mutableCopy];
+    [user removeObjectForKey:name];
+    msSetPref(@"EQUserPresets", user);
+    msEQLoadCurves();
+    for (NSString *sl in MSEQClasses) if ([msEQNames[sl] isEqualToString:name]) [msEQNames removeObjectForKey:sl]; // curve stays, now "Custom"
+    msEQSave();
+    [self reload];
+}
+- (void)switchChanged:(UISwitch *)sw {
+    msSetPref(@"EQOff", @(!sw.on));
+    msWriteEQPlist();
+    [self reload];
+}
+- (void)bandChanged:(UISlider *)sl {
+    float v = roundf(sl.value * 2) / 2;
+    if (fabsf(v) < 0.6f) v = 0; // a little stickiness at 0 dB
+    self.valueLabels[sl.tag].text = [self dbText:v];
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - _lastCommit >= 0.05) { // about 20 updates a second while dragging
+        _lastCommit = now;
+        msEQSetBand(self.slot, sl.tag, v);
+        [self.presetButton setTitle:[msEQName(self.slot) stringByAppendingString:@" ▾"] forState:UIControlStateNormal];
+    }
+}
+- (void)bandDone:(UISlider *)sl {
+    float v = roundf(sl.value * 2) / 2;
+    if (fabsf(v) < 0.6f) v = 0;
+    sl.value = v;
+    msEQSetBand(self.slot, sl.tag, v);
+    [self reload];
+}
+- (void)bandDoubleTapped:(UITapGestureRecognizer *)gr { // back to 0 dB
+    UISlider *sl = (UISlider *)gr.view;
+    sl.value = 0;
+    msEQSetBand(self.slot, sl.tag, 0);
+    [self reload];
+}
+- (void)closeTapped {
+    if (self.onClose) self.onClose();
+    [self removeFromSuperview];
+}
+@end
+
 @interface MSMixerView : UIView <UIGestureRecognizerDelegate, UIScrollViewDelegate>
 @property (nonatomic) BOOL paged; // Mixer Volumes at Medium: one app per page, swiped sideways like the player
 @property (nonatomic, strong) UIPageControl *pageDots;
@@ -2904,6 +3736,7 @@ static void msOpenAppByUser(NSString *b, UIView *from) {
 
 - (void)msModuleDidCollapse {
     self.hidden = YES;
+    [[self viewWithTag:999997] removeFromSuperview]; // the EQ panel closes with the module
     [self.progressTimer invalidate];
     self.progressTimer = nil;
     self.seekingID = nil;
@@ -3046,7 +3879,12 @@ static void msOpenAppByUser(NSString *b, UIView *from) {
             int rowpid = [m[@"pid"] intValue];
             if (rowpid > 0 && kill(rowpid, 0) != 0) continue; // dead process: the session is a zombie
             uint64_t rst = appState(d);
-            if (!native && !web && ![m[@"playing"] boolValue] && rst != 2) continue; // idle non-media apps are noise
+            // idle non-media apps are noise, but one that played lately keeps its row (Stopped Apps): apps that play video
+            // in a feed (Hinge) pause it when Control Center opens, which took the row away before it could be set
+            if (!native && !web) {
+                BOOL recent = msAppStoppedRecently(d);
+                if (![m[@"playing"] boolValue] && rst != 2 && !recent) continue;
+            }
             if (web) {
                 // WebKit keeps a page's audio session long after it stops (the tab moved on, the browser went to
                 // the background), which left a row behind. A web row that isn't playing stays a minute after it
@@ -3364,6 +4202,126 @@ static void msOpenAppByUser(NSString *b, UIView *from) {
 }
 
 
+// The top row (iOS 17+, not on the sideways pages of the Medium size): Master Boost while Volume Boost is on, and
+// the EQ button while the equalizer is enabled in Settings. With only the equalizer it is a short Equalizer row.
+- (CGFloat)addMasterRowAtY:(CGFloat)y width:(CGFloat)w {
+    BOOL boost = msMasterSupported() && msVolumeTop() > 1.0, eq = msEQEnabled();
+    if (!boost) {
+        CGFloat h = 44;
+        UIView *rv = [[UIView alloc] initWithFrame:CGRectMake(10, y, w - 20, h)];
+        rv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+        rv.layer.cornerCurve = kCACornerCurveContinuous;
+        rv.layer.cornerRadius = MAX(12.0, self.layer.cornerRadius - 4.0);
+        rv.clipsToBounds = YES;
+        rv.accessibilityIdentifier = @"eq-row";
+        UIImageSymbolConfiguration *icfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
+        UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(14, 8, 28, 28)];
+        icon.image = [[UIImage systemImageNamed:@"slider.vertical.3" withConfiguration:icfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        icon.tintColor = UIColor.whiteColor;
+        icon.contentMode = UIViewContentModeCenter;
+        [rv addSubview:icon];
+        UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(58, 0, rv.bounds.size.width - 58 - 70, h)];
+        label.text = msEQOn() ? [NSString stringWithFormat:@"Equalizer: %@", msEQName(msEQSlot(msEQRouteClass()))] : @"Equalizer: Off";
+        label.textColor = UIColor.whiteColor;
+        label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        label.adjustsFontSizeToFitWidth = YES;
+        [rv addSubview:label];
+        [rv addSubview:[self eqButtonAtX:rv.bounds.size.width - 12 - 44 y:(h - 26) / 2]];
+        [rv addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openEQ)]];
+        [self.rowsContent addSubview:rv];
+        return y + h + 6;
+    }
+    CGFloat h = 60;
+    UIView *rv = [[UIView alloc] initWithFrame:CGRectMake(10, y, w - 20, h)];
+    CGFloat volW = rv.bounds.size.width - 58 - 12 - 46; // like an app row's volume slider, percentage to its right
+    rv.backgroundColor = [UIColor colorWithWhite:1 alpha:0.12];
+    rv.layer.cornerCurve = kCACornerCurveContinuous;
+    rv.layer.cornerRadius = MAX(12.0, self.layer.cornerRadius - 4.0);
+    rv.clipsToBounds = YES;
+    rv.accessibilityIdentifier = @"master-row";
+    UIImageSymbolConfiguration *icfg = [UIImageSymbolConfiguration configurationWithPointSize:15 weight:UIImageSymbolWeightSemibold];
+    UIImageView *icon = [[UIImageView alloc] initWithFrame:CGRectMake(14, 11, 28, 28)];
+    icon.image = [[UIImage systemImageNamed:@"speaker.wave.3.fill" withConfiguration:icfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    icon.tintColor = UIColor.whiteColor;
+    icon.contentMode = UIViewContentModeCenter;
+    [rv addSubview:icon];
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectMake(58, 7, rv.bounds.size.width - 58 - 60, 18)];
+    label.text = @"Master Boost";
+    label.textColor = UIColor.whiteColor;
+    label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [rv addSubview:label];
+    UILabel *pct = [[UILabel alloc] initWithFrame:CGRectMake(58 + volW + 6, 24 + 8, 40, 16)];
+    pct.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(msReadMasterBoost() * 100)];
+    pct.textColor = [UIColor colorWithWhite:1 alpha:0.7];
+    pct.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    pct.textAlignment = NSTextAlignmentRight;
+    pct.tag = 5990;
+    [rv addSubview:pct];
+    UISlider *sl = [[UISlider alloc] initWithFrame:CGRectMake(58, 24, volW, 32)];
+    [sl setMinimumTrackImage:msPillImage(13, 0.9, YES) forState:UIControlStateNormal];
+    [sl setMaximumTrackImage:msPillImage(13, 0.25, YES) forState:UIControlStateNormal];
+    [sl setThumbImage:msPillImage(20, 1.0, YES) forState:UIControlStateNormal];
+    sl.minimumValue = 1;
+    sl.maximumValue = msVolumeTop();
+    sl.value = msReadMasterBoost();
+    sl.tag = 5991;
+    sl.accessibilityIdentifier = @"vol-master";
+    [sl addTarget:self action:@selector(masterChanged:) forControlEvents:UIControlEventValueChanged];
+    [sl addTarget:self action:@selector(masterTouchDown:) forControlEvents:UIControlEventTouchDown];
+    [sl addTarget:self action:@selector(masterTouchUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [rv addSubview:sl];
+    if (eq) [rv addSubview:[self eqButtonAtX:rv.bounds.size.width - 12 - 44 y:5]];
+    [self.rowsContent addSubview:rv];
+    return y + h + 6;
+}
+// the EQ button: filled while the equalizer is on
+- (UIButton *)eqButtonAtX:(CGFloat)x y:(CGFloat)y {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.frame = CGRectMake(x, y, 44, 26);
+    BOOL on = msEQOn();
+    [b setTitle:@"EQ" forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+    [b setTitleColor:on ? UIColor.blackColor : UIColor.whiteColor forState:UIControlStateNormal];
+    b.backgroundColor = on ? UIColor.whiteColor : [UIColor colorWithWhite:1 alpha:0.18];
+    b.layer.cornerRadius = 13;
+    b.layer.cornerCurve = kCACornerCurveContinuous;
+    b.accessibilityLabel = @"Equalizer";
+    b.accessibilityIdentifier = @"eq-button";
+    [b addTarget:self action:@selector(openEQ) forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+- (void)openEQ {
+    if ([self viewWithTag:999997]) return;
+    MSEQPanel *p = [[MSEQPanel alloc] initWithFrame:self.bounds];
+    p.layer.cornerRadius = self.layer.cornerRadius;
+    p.layer.cornerCurve = kCACornerCurveContinuous;
+    p.clipsToBounds = YES;
+    __weak typeof(self) weakSelf = self;
+    p.onClose = ^{ [weakSelf rebuild]; }; // the top row shows the new state
+    p.alpha = 0;
+    [self addSubview:p];
+    [UIView animateWithDuration:0.2 animations:^{ p.alpha = 1; }];
+}
+- (void)masterTouchDown:(UISlider *)sl { msSnapZone = NO; }
+- (void)masterChanged:(UISlider *)sl {
+    msSnapToUnity(sl);
+    UILabel *pct = (UILabel *)[sl.superview viewWithTag:5990];
+    pct.text = [NSString stringWithFormat:@"%d%%", (int)lroundf(sl.value * 100)];
+    static NSTimeInterval lastCommit;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    if (now - lastCommit >= 0.1) {
+        lastCommit = now;
+        msWriteMasterBoost(sl.value);
+    }
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(commitMaster:) object:sl];
+    [self performSelector:@selector(commitMaster:) withObject:sl afterDelay:0.12];
+}
+- (void)commitMaster:(UISlider *)sl { msWriteMasterBoost(sl.value); }
+- (void)masterTouchUp:(UISlider *)sl {
+    [NSObject cancelPreviousPerformRequestsWithTarget:self selector:@selector(commitMaster:) object:sl];
+    msWriteMasterBoost(sl.value);
+}
+
 - (void)rebuild {
     // paged: stay on the app shown before the rebuild
     NSString *pageID = nil;
@@ -3387,13 +4345,14 @@ static void msOpenAppByUser(NSString *b, UIView *from) {
     self.rowsView.alwaysBounceHorizontal = self.paged;
     self.rowsView.showsVerticalScrollIndicator = !self.paged;
     self.pageDots = nil;
-    for (UIView *v in [self.subviews copy]) if (v.tag != 999999 && v != self.rowsView) [v removeFromSuperview];
+    for (UIView *v in [self.subviews copy]) if (v.tag != 999999 && v.tag != 999997 && v != self.rowsView) [v removeFromSuperview];
     [self.rowsContent removeFromSuperview];
     self.rowsContent = [[UIView alloc] initWithFrame:self.bounds];
     [self.rowsView addSubview:self.rowsContent];
     if (self.rowsView.superview != self) [self addSubview:self.rowsView];
     self.rowsView.frame = self.bounds;
     for (UIView *v in self.subviews) if (v.tag == 999999) [self sendSubviewToBack:v];
+    for (UIView *v in self.subviews) if (v.tag == 999997) [self bringSubviewToFront:v]; // the EQ panel stays on top
     CGFloat w = self.bounds.size.width;
     if (w < 100) return;
     CGFloat y = 10;
@@ -3408,6 +4367,7 @@ static void msOpenAppByUser(NSString *b, UIView *from) {
         [self.rowsContent addSubview:note];
         y += 28;
     }
+    if (!self.paged && ((msMasterSupported() && msVolumeTop() > 1.0) || msEQEnabled())) y = [self addMasterRowAtY:y width:w];
     if (!self.rowsData.count) {
         UILabel *empty = [[UILabel alloc] initWithFrame:CGRectMake(0, y + 20, w, 40)];
         empty.text = @"No active audio sessions";
@@ -3811,6 +4771,16 @@ static NSString *msTimeText(double t) {
 
 - (void)updateRowState {
     for (UIView *rv in self.rowsContent.subviews) {
+        // the master row follows another writer (mixerctl boost) unless it is being dragged
+        if ([rv.accessibilityIdentifier isEqualToString:@"eq-row"]) continue;
+        if ([rv.accessibilityIdentifier isEqualToString:@"master-row"]) {
+            UISlider *sl = (UISlider *)[rv viewWithTag:5991];
+            if ([sl isKindOfClass:UISlider.class] && !sl.tracking && fabsf(sl.value - msReadMasterBoost()) > 0.005f) {
+                sl.value = msReadMasterBoost();
+                ((UILabel *)[rv viewWithTag:5990]).text = [NSString stringWithFormat:@"%d%%", (int)lroundf(sl.value * 100)];
+            }
+            continue;
+        }
         NSMutableArray *controls = [NSMutableArray array];
         for (UIView *c in rv.subviews) {
             if (c.tag >= 8801 && c.tag < 8900) [controls addObjectsFromArray:c.subviews];
@@ -4672,8 +5642,8 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     NSString *verb = args.firstObject.lowercaseString ?: @"";
     NSArray *rest = args.count > 1 ? [args subarrayWithRange:NSMakeRange(1, args.count - 1)] : @[];
     NSString *restText = [rest componentsJoinedByString:@" "];
-    NSString *usage = @"usage: mixerctl volume <app> <0-200|up|down|mute|unmute> | play|pause|toggle|next|previous [app] | "
-                       "hide|unhide <app> | mixing [on|off|toggle] | mix [all|chosen] | web [app|chosen|never] | enabled [on|off|toggle] | status | playing | last";
+    NSString *usage = @"usage: mixerctl volume <app> <0-200|up|down|mute|unmute> | boost [100-200|off|status] | eq [on|off|status|preset <name>|band <n> <dB>|reset] | play|pause|toggle|next|previous [app] | "
+                       "hide|unhide <app> | mixing [on|off|toggle] | mix [all|chosen] | web [app|chosen|never] | enabled [on|off|toggle] | speaker [0-100] | pills | status | playing | last";
     #define FAIL(msg) return @{@"code": @1, @"out": (msg)}
     #define OK(msg) return @{@"code": @0, @"out": (msg)}
     if ([verb isEqualToString:@"status"]) {
@@ -4695,6 +5665,43 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     }
     if ([verb isEqualToString:@"playing"]) OK(([NSString stringWithFormat:@"%lu", (unsigned long)msPlayingBundles().count]));
     if ([verb isEqualToString:@"last"]) OK(msLastStarted ?: @"None");
+    // Use iPhone Microphone: with Bluetooth headphones, apps record from the iPhone (audio part, iOS 17+)
+    if ([verb isEqualToString:@"mic"]) {
+        if (!MIXER_MIC) FAIL(@"The microphone choice is not in this version");
+        if (!msMultiOutput()) FAIL(@"The microphone choice needs iOS 17");
+        id cur = msPref(@"PhoneMic");
+        BOOL on = [cur respondsToSelector:@selector(boolValue)] && [cur boolValue];
+        NSString *w = restText.lowercaseString;
+        if ([w isEqualToString:@"on"]) on = YES;
+        else if ([w isEqualToString:@"off"]) on = NO;
+        else if ([w isEqualToString:@"toggle"]) on = !on;
+        else if (w.length) FAIL(usage);
+        if (w.length) msSetPref(@"PhoneMic", @(on));
+        OK(on ? @"On" : @"Off");
+    }
+    // the iPhone Speaker volume (apps on the speaker while the phone plays elsewhere): Mixer's and iOS's, which match
+    // the volume pills (each output's and each playing app's) without changing anything, while two outputs are in use
+    if ([verb isEqualToString:@"pills"]) {
+        if (!msTwoOutputs()) FAIL(@"The volume pills show while headphones or another output is in use");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            msPressRouteTarget = msRouteVolume();
+            [[MSVolumeHUD shared] showRoute:msPressRouteTarget speaker:msSpeakerVolume()];
+        });
+        OK(@"Shown");
+    }
+    if ([verb isEqualToString:@"speaker"]) {
+        if (!msMultiOutput()) FAIL(@"The speaker volume needs iOS 17");
+        NSString *w = restText;
+        if (w.length) {
+            NSScanner *sc = [NSScanner scannerWithString:w];
+            int pct;
+            if (![sc scanInt:&pct] || !sc.isAtEnd || pct < 0 || pct > 100) FAIL(usage);
+            msSetSpeakerVolume(pct / 100.0f);
+        }
+        float ios = -1;
+        BOOL haveIOS = msIOSSpeakerVolume(&ios);
+        OK(([NSString stringWithFormat:@"Speaker %.0f%%%@", msSpeakerVolume() * 100, haveIOS ? [NSString stringWithFormat:@" (iOS %.0f%%)", ios * 100] : @""]));
+    }
     if ([verb isEqualToString:@"mixing"] || [verb isEqualToString:@"enabled"]) {
         NSString *key = [verb isEqualToString:@"mixing"] ? @"Mixing" : @"Enabled";
         id cur = msPref(key);
@@ -4790,6 +5797,76 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         NSArray *words = @[@"Playing", @"Paused", @"", @"", @"Next Track", @"Previous Track"];
         OK(([NSString stringWithFormat:@"%@: %@", msNameOf(b), words[c]]));
     }
+    // Equalizer (iOS 17+): acts on the curve of the output in use (or the shared curve with Same Curve for All Outputs)
+    //   mixerctl eq [status|on|off|toggle] | eq preset <name> | eq band <1-10|Hz> <dB> | eq reset
+    if ([verb isEqualToString:@"eq"]) {
+        if (!msEQSupported()) FAIL(@"The equalizer is not available on this iOS");
+        NSString *eqUsage = @"usage: mixerctl eq [status|on|off|toggle] | eq preset <name> | eq band <1-10|Hz> <dB> | eq reset";
+        NSString *sub = rest.count ? [rest.firstObject lowercaseString] : @"status";
+        NSString *slot = msEQSlot(msEQRouteClass());
+        if ([sub isEqualToString:@"on"] || [sub isEqualToString:@"off"] || [sub isEqualToString:@"toggle"]) {
+            BOOL on = [sub isEqualToString:@"on"] || ([sub isEqualToString:@"toggle"] && !msEQOn());
+            if (on && !msEQEnabled()) msSetPref(@"EQEnabled", @YES);
+            msSetPref(@"EQOff", @(!on));
+            msWriteEQPlist();
+            OK(on ? @"On" : @"Off");
+        }
+        if ([sub isEqualToString:@"status"]) {
+            NSArray *g = msEQGains(slot);
+            NSArray *labels = @[@"31", @"62", @"125", @"250", @"500", @"1k", @"2k", @"4k", @"8k", @"16k"];
+            NSMutableArray *bands = [NSMutableArray array];
+            for (NSUInteger b = 0; b < g.count; b++) [bands addObject:[NSString stringWithFormat:@"%@ %+.1f", labels[b], [g[b] floatValue]]];
+            OK(([NSString stringWithFormat:@"EQ %@, output %@%@, preset %@, preamp %.1f dB\n%@", msEQOn() ? @"on" : msEQEnabled() ? @"off" : @"off (not enabled in Settings)",
+                 msEQClassName(msEQRouteClass()), msEQSameAll() ? @" (same curve for all)" : @"", msEQName(slot), msEQPreamp(g),
+                 [bands componentsJoinedByString:@", "]]));
+        }
+        if ([sub isEqualToString:@"preset"]) {
+            NSString *want = [[rest subarrayWithRange:NSMakeRange(1, rest.count - 1)] componentsJoinedByString:@" "];
+            NSMutableArray *all = [msEQPresetNames() mutableCopy];
+            NSDictionary *user = [msPref(@"EQUserPresets") isKindOfClass:NSDictionary.class] ? msPref(@"EQUserPresets") : @{};
+            [all addObjectsFromArray:[user.allKeys sortedArrayUsingSelector:@selector(localizedCaseInsensitiveCompare:)]];
+            for (NSString *name in all)
+                if ([name caseInsensitiveCompare:want] == NSOrderedSame && msEQApplyPreset(slot, name))
+                    OK(([NSString stringWithFormat:@"%@: %@", msEQClassName(msEQRouteClass()), name]));
+            FAIL(([NSString stringWithFormat:@"No preset named \"%@\". Presets: %@", want, [all componentsJoinedByString:@", "]]));
+        }
+        if ([sub isEqualToString:@"band"] && rest.count == 3) {
+            NSString *which = [rest[1] lowercaseString];
+            double n = [[which stringByReplacingOccurrencesOfString:@"k" withString:@""] doubleValue] * ([which hasSuffix:@"k"] ? 1000 : 1);
+            NSInteger band = -1;
+            if (n >= 1 && n <= 10 && ![which hasSuffix:@"k"] && floor(n) == n) band = (NSInteger)n - 1;
+            else if (n >= 20) { // nearest centre frequency
+                double best = 1e9;
+                const double freqs[10] = {31.25, 62.5, 125, 250, 500, 1000, 2000, 4000, 8000, 16000};
+                for (int b = 0; b < 10; b++) if (fabs(log2(n / freqs[b])) < best) { best = fabs(log2(n / freqs[b])); band = b; }
+            }
+            if (band < 0) FAIL(eqUsage);
+            msEQSetBand(slot, (NSUInteger)band, [rest[2] floatValue]);
+            OK(([NSString stringWithFormat:@"band %ld: %+.1f dB", (long)band + 1, [msEQGains(slot)[band] floatValue]]));
+        }
+        if ([sub isEqualToString:@"reset"]) {
+            for (NSString *sl in MSEQClasses) msEQApplyPreset(sl, @"Flat");
+            OK(@"All curves flat");
+        }
+        FAIL(eqUsage);
+    }
+    // Master Boost (iOS 17+): mixerctl boost [100-200|off|status]
+    if ([verb isEqualToString:@"boost"]) {
+        if (!msMasterSupported()) FAIL(@"Master Boost needs iOS 17");
+        NSString *arg = rest.count ? [rest.firstObject lowercaseString] : @"status";
+        if ([arg isEqualToString:@"status"])
+            OK(([NSString stringWithFormat:@"master boost %ld%%, volume boost %@, max %ld%%, limiter %@", lround(msReadMasterBoost() * 100),
+                 msVolumeBoost() ? @"on" : @"off", lround(msVolumeTop() * 100), msLimiterOn() ? @"on" : @"off"]));
+        if ([arg isEqualToString:@"off"]) { msWriteMasterBoost(1.0f); OK(@"master boost 100%"); }
+        if (!msVolumeBoost()) FAIL(@"Volume Boost is off: turn it on in Mixer's settings first");
+        NSScanner *sc = [NSScanner scannerWithString:[arg stringByReplacingOccurrencesOfString:@"%" withString:@""]];
+        double n;
+        if (rest.count != 1 || ![sc scanDouble:&n] || !sc.isAtEnd) FAIL(usage);
+        double want = n / 100.0;
+        double v = msWriteMasterBoost((float)(round(want * 100) / 100));
+        NSString *note = want > msVolumeTop() + 0.001 ? [NSString stringWithFormat:@" (limited to max %ld%%)", lround(msVolumeTop() * 100)] : @"";
+        OK(([NSString stringWithFormat:@"master boost %ld%%%@", lround(v * 100), note]));
+    }
     if ([verb isEqualToString:@"volume"]) {
         if (rest.count < 2) FAIL(usage);
         NSString *level = [rest.lastObject lowercaseString];
@@ -4822,23 +5899,57 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         OK(([NSString stringWithFormat:@"%@: %@%@", msNameOf(b), v < 0.001 ? @"Muted" : msPercent(v), note]));
     }
     // Settings > App Audio (prefs): each app's saved output and volume, set before it plays. Bundle IDs only.
-    //   appaudio                                  "top <max volume> outputs <0|1>", then "<app> <volume> <phone|speaker>" per app set
-    //   appaudio <app> volume <0-2> | output <phone|speaker>
+    //   appaudio                                  "top <max volume> outputs <0|1> mic <0|1>", then
+    //                                             "<app> <volume> <phone|speaker> <default|phone|headset>" per app set
+    //   appaudio <app> volume <0-2> | output <phone|speaker> | mic <default|phone|headset>
     if ([verb isEqualToString:@"appaudio"]) {
+        NSString *aaUsage = @"usage: appaudio [open [app] | <app> volume <0-2> | <app> output <phone|speaker>]";
+        // Settings at App Audio, on the page of the app named or the app in front
+        if (rest.count && [rest[0] isEqualToString:@"open"]) {
+            __block NSString *app = rest.count > 1 ? rest[1] : nil;
+            __block NSString *err = nil;
+            void (^work)(void) = ^{
+                if (!app.length) {
+                    id sb = UIApplication.sharedApplication;
+                    id front = [sb respondsToSelector:@selector(_accessibilityFrontMostApplication)] ? ((id (*)(id, SEL))objc_msgSend)(sb, @selector(_accessibilityFrontMostApplication)) : nil;
+                    NSString *fb = [front respondsToSelector:@selector(bundleIdentifier)] ? ((id (*)(id, SEL))objc_msgSend)(front, @selector(bundleIdentifier)) : nil;
+                    if ([fb isKindOfClass:NSString.class] && fb.length && ![fb isEqualToString:@"com.apple.Preferences"]) app = fb;
+                }
+                if (!app.length) { err = @"No app is open"; return; }
+                [@{@"app": app, @"at": @(CFAbsoluteTimeGetCurrent())} writeToFile:@STATEDIR "/openappaudio.plist" atomically:YES];
+                // off the main thread: LSApplicationWorkspace's open waits on SpringBoard, which runs this thread
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    Class ws = objc_getClass("LSApplicationWorkspace");
+                    id w = ws ? ((id (*)(id, SEL))objc_msgSend)(ws, NSSelectorFromString(@"defaultWorkspace")) : nil;
+                    SEL open = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+                    BOOL ok = [w respondsToSelector:open] &&
+                        ((BOOL (*)(id, SEL, NSURL *, id))objc_msgSend)(w, open, [NSURL URLWithString:@"prefs:root=Mixer"], nil);
+                    if (!ok) mslog(@"APPAUDIO Settings didn't open");
+                });
+            };
+            if (NSThread.isMainThread) work(); else dispatch_sync(dispatch_get_main_queue(), work);
+            if (err) FAIL(err);
+            mslog(@"APPAUDIO open %@", app);
+            OK(app);
+        }
         if (!rest.count) {
             NSDictionary *vols = msVolumes(), *outs = [NSDictionary dictionaryWithContentsOfFile:@MSOUTFILE] ?: @{};
+            NSDictionary *mics = [NSDictionary dictionaryWithContentsOfFile:@MSMICFILE] ?: @{};
             NSMutableSet *apps = [NSMutableSet setWithArray:vols.allKeys];
             [apps addObjectsFromArray:outs.allKeys];
-            NSMutableArray *lines = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"top %.2f outputs %d", msVolumeTop(), msMultiOutput()]];
+            [apps addObjectsFromArray:mics.allKeys];
+            NSMutableArray *lines = [NSMutableArray arrayWithObject:[NSString stringWithFormat:@"top %.2f outputs %d mic %d", msVolumeTop(), msMultiOutput(), MIXER_MIC && msMultiOutput()]];
             for (NSString *app in apps) {
                 if (![app isKindOfClass:NSString.class] || ![app containsString:@"."] || [app containsString:@" "]) continue;
                 id v = vols[app];
                 BOOL spk = [outs[app] isEqual:@"speaker"];
-                [lines addObject:[NSString stringWithFormat:@"%@ %.2f %@", app, [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 1.0, spk ? @"speaker" : @"phone"]];
+                id mic = mics[app];
+                [lines addObject:[NSString stringWithFormat:@"%@ %.2f %@ %@", app, [v respondsToSelector:@selector(doubleValue)] ? [v doubleValue] : 1.0,
+                                  spk ? @"speaker" : @"phone", [mic isEqual:@"phone"] || [mic isEqual:@"headset"] ? mic : @"default"]];
             }
             OK([lines componentsJoinedByString:@"\n"]);
         }
-        if (rest.count != 3) FAIL(@"usage: appaudio [<app> volume <0-2> | <app> output <phone|speaker>]");
+        if (rest.count != 3) FAIL(aaUsage);
         NSString *app = rest[0], *what = [rest[1] lowercaseString], *val = [rest[2] lowercaseString];
         if ([what isEqualToString:@"volume"]) {
             double v = MAX(0, MIN(msVolumeTop(), round(val.doubleValue * 100) / 100));
@@ -4851,7 +5962,17 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
             msSetAppOutput(app, [val isEqualToString:@"speaker"] ? @"speaker" : nil);
             OK(([NSString stringWithFormat:@"%@ %@", app, val]));
         }
-        FAIL(@"usage: appaudio [<app> volume <0-2> | <app> output <phone|speaker>]");
+        if ([what isEqualToString:@"mic"]) {
+            if (!MIXER_MIC) FAIL(@"The microphone choice is not in this version");
+            if (!msMultiOutput()) FAIL(@"The microphone choice needs iOS 17");
+            if (![@[@"default", @"phone", @"headset"] containsObject:val]) FAIL(aaUsage);
+            NSMutableDictionary *d = [[NSDictionary dictionaryWithContentsOfFile:@MSMICFILE] mutableCopy] ?: [NSMutableDictionary dictionary];
+            if ([val isEqualToString:@"default"]) [d removeObjectForKey:app]; else d[app] = val;
+            [d writeToFile:@MSMICFILE atomically:YES];
+            mslog(@"MIC %@ -> %@", app, val);
+            OK(([NSString stringWithFormat:@"%@ %@", app, val]));
+        }
+        FAIL(aaUsage);
     }
     FAIL(usage);
     #undef FAIL
@@ -5162,8 +6283,33 @@ static void resolveMediaRemote(void) {
             } @catch (NSException *e) { mslog(@"SIMCHK exception %@ %@", e.name, e.reason); }
         });
 #endif
+        // master boost's app list follows the sessions (deferred: the app controller isn't ready at start)
+        int boostAppsToken;
+        notify_register_dispatch("com.goldenappleguy.mixer.audio.sessions", &boostAppsToken, dispatch_get_main_queue(), ^(int t) {
+            if (msMasterSupported()) msUpdateBoostApps();
+        });
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (msMasterSupported()) msUpdateBoostApps();
             msWriteBoostPlist();
+            msWriteEQPlist();
+            // the equalizer's curve follows the output (speaker, Bluetooth, other)
+            // the volume buttons while the phone plays on the speaker itself change iOS's speaker volume: take it at once
+            for (NSString *name in @[@"AVSystemController_SystemVolumeDidChangeNotification", @"SystemVolumeDidChange"])
+                [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+                    // only a real change (buttons, Control Center): a route change also sends one, with the speaker's held 100%
+                    NSString *why = n.userInfo[@"AVSystemController_AudioVolumeChangeReasonNotificationParameter"];
+                    if (CFAbsoluteTimeGetCurrent() - msLastRouteChange < 1.5) return;
+                    if ([why isKindOfClass:NSString.class] && ![why isEqualToString:@"ExplicitVolumeChange"]) return;
+                    if (msRouteIsBuiltIn()) msAdoptIOSSpeakerVolume();
+                }];
+            [NSNotificationCenter.defaultCenter addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
+                msLastRouteChange = CFAbsoluteTimeGetCurrent();
+                msWriteEQPlist();
+                [[MSVolumeHUD shared] refreshAppOutputs];
+                msSyncIOSSpeaker(); // another output: iOS's speaker volume to 100%; the speaker again: back to Mixer's level
+                // the port can trail the notification: look again shortly
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ msWriteEQPlist(); msSyncIOSSpeaker(); });
+            }];
             msRestoreSpeakerVolume();
             msPublishSpeakerApps();
             msStartBatteryWatch();
@@ -5179,6 +6325,7 @@ static void resolveMediaRemote(void) {
             if (msPlayAllOn) msInstallPlayAllHooks();
             msClampBoost();
             msWriteBoostPlist(); // the limiter settings reach the audio part at once
+            msWriteEQPlist();
             if (activeMixerView && !activeMixerView.hidden) [activeMixerView rebuild];
             msWriteMixFilter();
             msPublishMixing();
@@ -5195,6 +6342,11 @@ static void resolveMediaRemote(void) {
             NSString *b = [a respondsToSelector:@selector(bundleIdentifier)] ? [a performSelector:@selector(bundleIdentifier)] : nil;
             if (!b.length || !msMultiOutput()) { mslog(@"OUTPUT app menu: pid %d not found", pid); return; }
             msSetAppOutput(b, (st & 1) ? @"speaker" : nil);
+        });
+        int eqResetToken; // Settings > Reset Equalizer
+        notify_register_dispatch("com.goldenappleguy.mixer/eqreset", &eqResetToken, dispatch_get_main_queue(), ^(int t) {
+            for (NSString *sl in MSEQClasses) msEQApplyPreset(sl, @"Flat");
+            mslog(@"EQ reset to flat");
         });
         int headsetToken;
         notify_register_dispatch("com.goldenappleguy.mixer/headset", &headsetToken, dispatch_get_main_queue(), ^(int t) {
@@ -5220,24 +6372,21 @@ static void resolveMediaRemote(void) {
         });
         resolveMediaRemote();
         msStarted = YES;
-        // memory watch. Logs the footprint when it moves 8 MB or more (checked every 60 s). Test builds
-        // (make MEMTEST=1, and the simulator build) also run a Control Center open/close test when STATEDIR/memtest
-        // appears (its text = number of rounds, default 20); one run at a time.
+        // memory watch, test builds only (make MEMTEST=1, and the simulator build): logs the footprint when it moves
+        // 8 MB or more (checked every 10 s), and runs a Control Center open/close test when STATEDIR/memtest appears
+        // (its text = number of rounds, default 20); one run at a time. Release builds keep no timer: the footprint is
+        // still logged at startup and as Control Center opens and closes.
         static double lastMem;
         lastMem = msFootprintMB();
         mslog(@"MEM start %.1f MB", lastMem);
+#if MS_MEMTEST || TARGET_OS_SIMULATOR
         static dispatch_source_t memTimer;
         memTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
-#if MS_MEMTEST || TARGET_OS_SIMULATOR
         const int64_t memEvery = 10;
-#else
-        const int64_t memEvery = 60;
-#endif
         dispatch_source_set_timer(memTimer, dispatch_time(DISPATCH_TIME_NOW, memEvery * NSEC_PER_SEC), memEvery * NSEC_PER_SEC, (memEvery / 4) * NSEC_PER_SEC);
         dispatch_source_set_event_handler(memTimer, ^{
             double m = msFootprintMB();
             if (fabs(m - lastMem) >= 8) { mslog(@"MEM %.1f MB (%+.1f)", m, m - lastMem); lastMem = m; }
-#if MS_MEMTEST || TARGET_OS_SIMULATOR
             static BOOL memTestRunning;
             NSString *tp = @STATEDIR "/memtest";
             if (memTestRunning || access(tp.UTF8String, F_OK) != 0) return;
@@ -5268,9 +6417,9 @@ static void resolveMediaRemote(void) {
             };
             weakRound = round;
             round();
-#endif
         });
         dispatch_resume(memTimer);
+#endif
         mslog(@"loaded (no hooks into Apple's media module; Mixer Player is the module)");
         if (pRegisterForNowPlayingNotifications && activePlayerPathsNotificationName) {
             pRegisterForNowPlayingNotifications(dispatch_get_main_queue());

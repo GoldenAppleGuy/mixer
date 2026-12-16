@@ -149,8 +149,16 @@ static float msSpeakerVolume(void) {
 }
 static void msTellVolumeControllers(void) {
     float v = msOnSpeaker() ? msSpeakerVolume() : -1;
-    if (v >= 0) [[NSNotificationCenter defaultCenter] postNotificationName:@"AVSystemController_SystemVolumeDidChangeNotification" object:nil
-        userInfo:@{@"AVSystemController_AudioVolumeNotificationParameter": @(v), @"AVSystemController_AudioVolumeChangeReasonNotificationParameter": @"ExplicitVolumeChange"}];
+    // every kind of slider hears the level of the output the app now plays on, in both directions: the system's
+    // volume notice, and a change of the session's outputVolume for apps that observe it (Plexamp's own slider)
+    AVAudioSession *session = AVAudioSession.sharedInstance;
+    float now = v >= 0 ? v : session.outputVolume; // the phone's output's level (the hook returns it off the speaker)
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"AVSystemController_SystemVolumeDidChangeNotification" object:nil
+        userInfo:@{@"AVSystemController_AudioVolumeNotificationParameter": @(now), @"AVSystemController_AudioVolumeChangeReasonNotificationParameter": @"ExplicitVolumeChange"}];
+    @try {
+        [session willChangeValueForKey:@"outputVolume"];
+        [session didChangeValueForKey:@"outputVolume"];
+    } @catch (...) {}
     for (id c in volumeControllers.allObjects) {
         @try {
             float shown = v >= 0 ? v : [[c valueForKey:@"volumeValue"] floatValue];

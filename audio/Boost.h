@@ -1,4 +1,4 @@
-// MixerAudio output boost (audiomxd on iOS 17+, mediaserverd on iOS 14 and 15). A per-app duck above 1.0 reaches the final mix as
+// MixerAudio output boost (audiomxd on iOS 17+, mediaserverd on iOS 14 and 15). Per-app duck above 1.0 and master boost both reach the final mix as
 // float32 and can go over full scale, so every boosted output goes through a peak limiter with a -1 dBFS ceiling.
 // The DSP core below is pure C and builds on macOS (define MX_BOOST_TEST for the Mac test in tools/boost-test.c).
 // The iOS part (guarded by !MX_BOOST_TEST) must be included after blog(), MIXDIR and MXFind.h / substrate.h.
@@ -8,6 +8,7 @@
 #include <stdint.h>
 #include <string.h>
 #include <CoreAudio/CoreAudioTypes.h>
+#include "EQ.h"
 
 typedef struct { float env; int hold; float g; int primed; } MXBoostState;
 #define MXB_HOLD 240            // default hold: 5 ms at 48 kHz
@@ -165,6 +166,13 @@ typedef struct MXBRecord {
     _Atomic uint32_t peakIn, peakOut, minLim; // float bits (non-negative floats order like their bits)
     bool speaker;  // VirtualAudioDevice_SpeakerAlert: per-app speaker output, with its own volume
     float spkCur;  // IO thread only
+    // equalizer (EQ.h), IO thread only: the curve in use is eqc[eqCur]; a new one goes in the other slot
+    double rate;   // the output's sample rate, for the filter design
+    MXEQState eq;
+    MXEQCoefs eqc[2];
+    int eqCur;
+    uint32_t eqSeq, eqClass;
+    bool eqLive, eqBoosts; // a curve other than flat is in use; it adds gain (the limiter must run)
 } MXBRecord;
 
 static _Atomic uint32_t mxbActive;
@@ -204,6 +212,48 @@ static void mxbSpeakerGain(MXBRecord *rec, AudioBufferList *out) {
         }
     }
     rec->spkCur = t;
+}
+// ---- equalizer parameters: written by mxEQSetParams (not real-time), read by the IO threads through a seqlock.
+// Three curves, by output: 0 = iPhone Speaker, 1 = Bluetooth, 2 = wired and other outputs. The speaker output
+// (per-app speaker) always uses 0; the media outputs use the class of the phone's current output.
+typedef struct { float gain[3][MXEQ_BANDS]; float pre[3]; } MXEQParams;
+static MXEQParams mxeqParams;
+static _Atomic uint32_t mxeqSeq;   // odd while mxeqParams is being written
+static _Atomic uint32_t mxeqOn;    // the EQ is on
+static _Atomic uint32_t mxeqRoute; // class of the phone's current output
+// Runs the EQ on one output's buffer (layout already checked). Returns true when the curve in use adds gain, so the
+// limiter must run. A curve change (or turning the EQ off) crossfades; once flat and off, nothing is touched.
+static bool mxbEQ(MXBRecord *rec, AudioBufferList *out, uint32_t frames) {
+    bool on = atomic_load_explicit(&mxeqOn, memory_order_relaxed) != 0;
+    if (!on && !rec->eqLive) return false;
+    int next = rec->eqCur;
+    uint32_t cls = rec->speaker ? 0 : atomic_load_explicit(&mxeqRoute, memory_order_relaxed);
+    if (cls > 2) cls = 2;
+    if (on) {
+        uint32_t seq = atomic_load_explicit(&mxeqSeq, memory_order_acquire);
+        if (!(seq & 1) && (seq != rec->eqSeq || cls != rec->eqClass || !rec->eqLive)) {
+            float g[MXEQ_BANDS], pre = mxeqParams.pre[cls];
+            memcpy(g, mxeqParams.gain[cls], sizeof g);
+            atomic_thread_fence(memory_order_acquire);
+            if (atomic_load_explicit(&mxeqSeq, memory_order_relaxed) == seq) { // not torn by a writer
+                next = 1 - rec->eqCur;
+                mxeqMakeCoefs(&rec->eqc[next], g, pre, rec->rate);
+                bool boosts = pre > 0.01f;
+                for (int b = 0; b < MXEQ_BANDS; b++) if (g[b] > 0.01f) boosts = true;
+                rec->eqBoosts = boosts;
+                rec->eqSeq = seq;
+                rec->eqClass = cls;
+            }
+        }
+    } else if (!rec->eqc[rec->eqCur].flat) { // turned off: fade to flat once
+        next = 1 - rec->eqCur;
+        mxeqMakeCoefs(&rec->eqc[next], NULL, 0, rec->rate);
+        rec->eqBoosts = false;
+    }
+    bool ran = mxBoostSamplesOK(out) && mxeqRun(&rec->eq, out, frames, &rec->eqc[rec->eqCur], &rec->eqc[next]);
+    rec->eqCur = next;
+    rec->eqLive = on || !rec->eqc[next].flat; // off: live until the fade to flat has run
+    return ran && on && rec->eqBoosts;
 }
 static _Atomic uint32_t mxbDebug;
 static _Atomic uint32_t mxbHold;                        // frames
@@ -268,24 +318,29 @@ static OSStatus mxbIOProc(MXBAudioObjectID dev, const AudioTimeStamp *now, const
     MXBRecord *rec = client;
     OSStatus r = rec->origProc(dev, now, in, inTime, out, outTime, rec->origClientData);
     if (rec->speaker && out) mxbSpeakerGain(rec, out); // before the limiter: it sees the real level
+    // the equalizer, before the limiter: a curve that adds gain makes the limiter run even when nothing is boosted
+    uint32_t eqFrames;
+    bool dbg0 = atomic_load_explicit(&mxbDebug, memory_order_relaxed);
+    if (dbg0 && out && mxBoostSamplesOK(out)) mxbMaxF(&rec->peakIn, mxbPeak(out)); // the level before the EQ
+    bool eqBoost = out && mxBoostLayout(out, &eqFrames) && eqFrames && mxbEQ(rec, out, eqFrames);
     // the speaker output above 100% (Speaker Boost) is limited even when no app is boosted
     bool spkBoost = rec->speaker && mxbLoadF(&mxbSpkGain) > 1.0f;
-    if (!spkBoost && !atomic_load_explicit(&mxbActive, memory_order_relaxed)) {
+    bool boostOn = atomic_load_explicit(&mxbActive, memory_order_relaxed) != 0;
+    if (!spkBoost && !boostOn && !eqBoost) {
         rec->state.primed = 0;
-        if (out && atomic_load_explicit(&mxbDebug, memory_order_relaxed) && mxBoostSamplesOK(out)) {
-            float p = mxbPeak(out);
-            mxbMaxF(&rec->peakIn, p);
-            mxbMaxF(&rec->peakOut, p);
+        if (out && dbg0 && mxBoostSamplesOK(out)) {
+            mxbMaxF(&rec->peakOut, mxbPeak(out));
             atomic_fetch_add_explicit(&rec->calls, 1, memory_order_relaxed);
         }
         return r;
     }
     if (!out) return r;
-    bool dbg = atomic_load_explicit(&mxbDebug, memory_order_relaxed);
-    if (dbg) mxbMaxF(&rec->peakIn, mxbPeak(out));
+    bool dbg = dbg0;
     MXBoostStats st = {1.0f, 0};
     MXBoostParams prm = {mxbLoadF(&mxbCeiling), mxbLoadF(&mxbRel), atomic_load_explicit(&mxbLimitOn, memory_order_relaxed) != 0,
                          (int)atomic_load_explicit(&mxbHold, memory_order_relaxed), mxbLoadF(&mxbKnee)};
+    if (eqBoost) prm.limit = true;                  // the EQ adds gain: the limiter always runs
+    if (!boostOn && !spkBoost) prm.knee = 0;        // the Loudness stage is part of boost, not of the EQ
     bool ok = mxBoostRun(&rec->state, out, 1.0f, &prm, dbg ? &st : NULL); // the mix is already at each session's level: limit only
     if (dbg) {
         atomic_fetch_add_explicit(&rec->calls, 1, memory_order_relaxed);
@@ -417,6 +472,8 @@ static OSStatus mxbCreateIOProcID(MXBAudioObjectID dev, MXBIOProc proc, void *cl
     rec->deviceID = dev;
     rec->speaker = [uid isEqualToString:@"VirtualAudioDevice_SpeakerAlert"];
     rec->spkCur = 1.0f;
+    rec->rate = f.mSampleRate > 1000 ? f.mSampleRate : 48000;
+    mxeqMakeCoefs(&rec->eqc[0], NULL, 0, rec->rate); // flat until the EQ says otherwise
     mxbStoreF(&rec->minLim, 1.0f);
     @synchronized (mxbLock) { [mxbRecs addObject:[NSValue valueWithPointer:rec]]; }
     blog(@"BOOST wrap dev=%u kind=media uid=%@ name=%@ format=%@", dev, uid, name ?: @"?", format);
@@ -452,9 +509,10 @@ static void mxbTick(void) {
         mxbStoreF(&r->minLim, 1.0f);
         if (!calls) continue;
         float gr = minLim < 1.0f ? -20.0f * log10f(minLim) : 0.0f;
-        blog(@"BOOST dev=%u calls=%u in=%.3f (%.1f dBFS) out=%.3f (%.1f dBFS) maxGR=%.1f dB limited=%u failed=%u active=%d lim=%s rel=%.0fms ceil=%.1fdB kind=media",
+        blog(@"BOOST dev=%u calls=%u in=%.3f (%.1f dBFS) out=%.3f (%.1f dBFS) maxGR=%.1f dB limited=%u failed=%u active=%d lim=%s rel=%.0fms ceil=%.1fdB eq=%s cls=%u rate=%.0f kind=%s",
              r->deviceID, calls, pin, 20.0f * log10f(pin), pout, 20.0f * log10f(pout), gr, limited, failed, active,
-             limitOn ? "on" : "off", mxbLoadF(&mxbRelMs), mxbLoadF(&mxbCeilDB));
+             limitOn ? "on" : "off", mxbLoadF(&mxbRelMs), mxbLoadF(&mxbCeilDB), r->eqLive ? (r->eqBoosts ? "boost" : "on") : "off",
+             r->eqClass, r->rate, r->speaker ? "speaker" : "media");
     }
 }
 
@@ -485,6 +543,24 @@ static void mxBoostSetState(bool active, bool debug, bool limit, float releaseMs
     if (mxbInstalled) mxbSetDebugTimer(debug);
 }
 
+// Called when eq.plist changes (not real-time): on/off, the phone's output class and the three curves (dB).
+static __attribute__((unused)) void mxEQSetParams(bool on, uint32_t route, const float gains[3][MXEQ_BANDS], const float pre[3]) {
+    static NSObject *lock;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ lock = [NSObject new]; });
+    @synchronized (lock) {
+        atomic_fetch_add_explicit(&mxeqSeq, 1, memory_order_acq_rel); // odd: being written
+        atomic_thread_fence(memory_order_release);
+        for (int c = 0; c < 3; c++) {
+            for (int b = 0; b < MXEQ_BANDS; b++) mxeqParams.gain[c][b] = mxeqClampDB(gains[c][b]);
+            mxeqParams.pre[c] = isfinite(pre[c]) ? fminf(fmaxf(pre[c], -24.0f), 12.0f) : 0.0f;
+        }
+        atomic_fetch_add_explicit(&mxeqSeq, 1, memory_order_release); // even: done
+    }
+    atomic_store(&mxeqRoute, route > 2 ? 2 : route);
+    atomic_store(&mxeqOn, on ? 1 : 0);
+}
+
 // Called from the MixerAudio ctor (iOS 17 path) before mixerStart().
 // speaker: per-app output is on (iOS 17+), so the iPhone Speaker output gets wrapped for its own volume even when
 // boost itself can't run (boost.off, or AudioToolbox not found): then only that output is wrapped and nothing is limited.
@@ -506,12 +582,15 @@ static void mxBoostInstall(bool speaker) {
     blog(@"BOOST AudioDeviceCreateIOProcID wrap %@ (AudioToolbox __TEXT 0x%lx-0x%lx)", mxbInstalled ? @"installed" : @"FAILED", (unsigned long)mxbTextLo, (unsigned long)mxbTextHi);
 }
 
-typedef struct { BOOL limit; float releaseMs; float ceilingDB; float holdMs; float loudness; float speakerBoost; } MXBoostSettings;
+typedef struct { float master; BOOL limit; float releaseMs; float ceilingDB; float holdMs; float loudness; float speakerBoost; NSSet *apps; } MXBoostSettings;
 // boost.plist, written by SpringBoard next to volumes.plist
 static MXBoostSettings mxBoostSettings(NSString *path) {
     NSDictionary *b = [NSDictionary dictionaryWithContentsOfFile:path];
-    NSNumber *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"], *h = b[@"holdMs"], *ld = b[@"loudness"], *sb = b[@"speakerBoost"];
+    NSNumber *m = b[@"master"], *l = b[@"limiter"], *r = b[@"releaseMs"], *c = b[@"ceilingDB"], *h = b[@"holdMs"], *ld = b[@"loudness"], *sb = b[@"speakerBoost"];
+    NSArray *a = b[@"apps"];
     MXBoostSettings s;
+    s.apps = [a isKindOfClass:NSArray.class] ? [NSSet setWithArray:a] : [NSSet set];
+    s.master = fminf(fmaxf([m isKindOfClass:NSNumber.class] ? m.floatValue : 1.0f, 1.0f), 2.0f);
     s.limit = [l isKindOfClass:NSNumber.class] ? l.boolValue : YES;
     s.releaseMs = fminf(fmaxf([r isKindOfClass:NSNumber.class] ? r.floatValue : 80.0f, 10.0f), 1000.0f);
     s.ceilingDB = fminf(fmaxf([c isKindOfClass:NSNumber.class] ? c.floatValue : -1.0f, -12.0f), 0.0f);

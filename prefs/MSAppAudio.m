@@ -1,4 +1,4 @@
-// Settings > App Audio: each app's output (iOS 17+) and volume, set whether or not it has played. Mixer in
+// Settings > App Audio: each app's output and microphone (iOS 17+) and volume, set whether or not it has played. Mixer in
 // SpringBoard keeps both by bundle ID and the audio part uses them when the app's audio starts.
 //
 // The list and the per-app page are AltList's (ATLApplicationListSubcontrollerController and
@@ -40,6 +40,8 @@ static void MSASend(NSArray<NSString *> *args) {
 // before Mixer has handled a change sent just before it).
 static double msaTop = 1.0;
 static BOOL msaOutputs;
+static BOOL msaMics; // the microphone choice works here (iOS 17+)
+static NSMutableDictionary<NSString *, NSString *> *msaMic; // app -> phone | headset (absent = default)
 static NSMutableDictionary<NSString *, NSNumber *> *msaVolumes;
 static NSMutableSet<NSString *> *msaSpeaker;
 static NSMutableSet<NSString *> *msaChanged; // apps changed here since the last read
@@ -47,10 +49,12 @@ static NSUInteger msaLoadGen;
 static void MSAReset(void) {
     msaVolumes = [NSMutableDictionary dictionary];
     msaSpeaker = [NSMutableSet set];
+    msaMic = [NSMutableDictionary dictionary];
     msaChanged = [NSMutableSet set];
     BOOL ios17 = NO;
     if (@available(iOS 17.0, *)) ios17 = YES;
     msaOutputs = ios17; // until Mixer says otherwise
+    msaMics = NO; // until Mixer says it works
 }
 static void MSALoad(void (^done)(void)) {
     NSUInteger gen = ++msaLoadGen;
@@ -60,10 +64,16 @@ static void MSALoad(void (^done)(void)) {
             if (gen != msaLoadGen || !out) return;
             for (NSString *line in [out componentsSeparatedByString:@"\n"]) {
                 NSArray *w = [line componentsSeparatedByString:@" "];
-                if (w.count == 4 && [w[0] isEqualToString:@"top"]) { msaTop = MAX(1.0, [w[1] doubleValue]); msaOutputs = [w[3] boolValue]; continue; }
-                if (w.count != 3 || [msaChanged containsObject:w[0]]) continue;
+                if (w.count >= 4 && [w[0] isEqualToString:@"top"]) {
+                    msaTop = MAX(1.0, [w[1] doubleValue]);
+                    msaOutputs = [w[3] boolValue];
+                    msaMics = w.count >= 6 && [w[5] boolValue];
+                    continue;
+                }
+                if (w.count < 3 || [msaChanged containsObject:w[0]]) continue;
                 msaVolumes[w[0]] = @([w[1] doubleValue]);
                 if ([w[2] isEqualToString:@"speaker"]) [msaSpeaker addObject:w[0]];
+                if (w.count >= 4 && ([w[3] isEqualToString:@"phone"] || [w[3] isEqualToString:@"headset"])) msaMic[w[0]] = w[3];
             }
             if (done) done();
         });
@@ -72,6 +82,7 @@ static void MSALoad(void (^done)(void)) {
 static NSString *MSAPreview(NSString *app) {
     NSMutableArray *parts = [NSMutableArray array];
     if (msaOutputs && [msaSpeaker containsObject:app]) [parts addObject:@"iPhone Speaker"];
+    if (msaMics && msaMic[app]) [parts addObject:[msaMic[app] isEqualToString:@"phone"] ? @"iPhone Mic" : @"Headphone Mic"];
     NSNumber *v = msaVolumes[app];
     if (v && fabs(v.doubleValue - 1.0) > 0.004) [parts addObject:[NSString stringWithFormat:@"%ld%%", lround(v.doubleValue * 100)]];
     return [parts componentsJoinedByString:@", "];
@@ -115,6 +126,15 @@ static NSString *MSAPreview(NSString *app) {
     if ([self respondsToSelector:s]) app = ((NSString *(*)(id, SEL))objc_msgSend)(self, s);
     return app ?: [self.specifier propertyForKey:@"applicationIdentifier"];
 }
+// read what Mixer has, then show it: opened on its own (Open App Audio) nothing has read it yet, and settings changed
+// elsewhere since the list was read show too
+- (void)viewDidLoad {
+    struct objc_super sup = {self, NSClassFromString(@"ATLApplicationListSubcontroller")};
+    ((void (*)(struct objc_super *, SEL))objc_msgSendSuper)(&sup, _cmd);
+    if (!msaVolumes) MSAReset();
+    __weak PSListController *weakSelf = self;
+    MSALoad(^{ [weakSelf reloadSpecifiers]; });
+}
 - (NSArray *)specifiers {
     NSMutableArray *specs = [self valueForKey:@"_specifiers"];
     if (specs) return specs;
@@ -128,6 +148,15 @@ static NSString *MSAPreview(NSString *app) {
         ((void (*)(id, SEL, id, id))objc_msgSend)(seg, NSSelectorFromString(@"setValues:titles:"), @[@"phone", @"speaker"], @[@"Phone Output", @"iPhone Speaker"]);
         [seg setProperty:@"output" forKey:@"key"];
         [specs addObject:seg];
+    }
+    if (msaMics) {
+        PSSpecifier *mg = [PSSpecifier groupSpecifierWithName:@"Microphone"];
+        [mg setProperty:@"With Bluetooth headphones. iPhone keeps full-quality sound in the headphones, about 0.3 seconds behind. Default follows Use iPhone Microphone." forKey:@"footerText"];
+        [specs addObject:mg];
+        PSSpecifier *mseg = [PSSpecifier preferenceSpecifierNamed:@"Microphone" target:self set:@selector(msaSetMic:specifier:) get:@selector(msaMic:) detail:nil cell:PSSegmentCell edit:nil];
+        ((void (*)(id, SEL, id, id))objc_msgSend)(mseg, NSSelectorFromString(@"setValues:titles:"), @[@"default", @"phone", @"headset"], @[@"Default", @"iPhone Mic", @"Headphones"]);
+        [mseg setProperty:@"mic" forKey:@"key"];
+        [specs addObject:mseg];
     }
     PSSpecifier *g = [PSSpecifier groupSpecifierWithName:@"Volume"];
     [g setProperty:@"Used when the app plays, whether or not it has played yet." forKey:@"footerText"];
@@ -153,6 +182,14 @@ static NSString *MSAPreview(NSString *app) {
     [msaChanged addObject:app];
     if (spk) [msaSpeaker addObject:app]; else [msaSpeaker removeObject:app];
     MSASend(@[@"appaudio", app, @"output", spk ? @"speaker" : @"phone"]);
+}
+- (id)msaMic:(PSSpecifier *)s { return msaMic[self.msaApp] ?: @"default"; }
+- (void)msaSetMic:(id)value specifier:(PSSpecifier *)s {
+    NSString *app = self.msaApp;
+    if (!app || ![value isKindOfClass:NSString.class]) return;
+    [msaChanged addObject:app];
+    if ([value isEqualToString:@"default"]) [msaMic removeObjectForKey:app]; else msaMic[app] = value;
+    MSASend(@[@"appaudio", app, @"mic", value]);
 }
 - (id)msaVolume:(PSSpecifier *)s { return @(lround([msaVolumes[self.msaApp] ?: @1 doubleValue] * 100)); }
 - (void)msaSetVolume:(id)value specifier:(PSSpecifier *)s {

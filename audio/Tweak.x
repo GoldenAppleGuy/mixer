@@ -3,6 +3,12 @@
 // when both are ordinary media sessions. Calls, Siri, alarms, ringtones, recording: untouched.
 // Native sessions become mixable only while another app is using PiP, preserving normal Now Playing behaviour otherwise.
 #import <Foundation/Foundation.h>
+// Use iPhone Microphone (Bluetooth headphones keep A2DP while apps record from the iPhone) is held back: calls in apps
+// that don't allow A2DP fall to the iPhone speaker (fix in progress: tweaks/mixer-mic-a2dp-calls.patch). Build with
+// MIXER_MIC=1 to bring it back.
+#ifndef MIXER_MIC
+#define MIXER_MIC 0
+#endif
 #import "../MXLog.h"
 #import <substrate.h>
 #import <dlfcn.h>
@@ -20,6 +26,7 @@
 #define MIXFILTER DIR "mixfilter.plist" // SpringBoard writes: { Whitelist: [ids], Blacklist: [ids] }
 #define AUTOMIXOFF DIR "mixer-audio.automix.off" // exists = automatic PiP mixing off
 #define NPOFF DIR "mixer-audio.np.off" // exists = leave the Now Playing flag alone
+#define MICFILE DIR "mics.plist" // SpringBoard writes: { bundle ID: "phone" | "headset" }
 
 @interface NSObject (MXCoreSession)
 - (NSString *)clientName;
@@ -32,6 +39,7 @@
 - (BOOL)isPlaying;
 - (BOOL)isPiPPossible;
 - (BOOL)isTheAssistant;
+- (BOOL)enableBluetoothRecordingPreference;
 - (BOOL)hasPhoneCallBehavior;
 - (BOOL)isAirPlayReceiverSession;
 - (BOOL)isSharePlayCallSession;
@@ -142,7 +150,7 @@ static NSDictionary *mixFilter(void) {
         if (filter && now - readAt < 1) return filter;
         readAt = now;
         NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:@(MIXFILTER)];
-        id w = raw[@"Whitelist"], b = raw[@"Blacklist"], web = raw[@"WebAudio"], paths = raw[@"AppPaths"], mix = raw[@"Mixing"], svc = raw[@"ServiceApps"];
+        id w = raw[@"Whitelist"], b = raw[@"Blacklist"], web = raw[@"WebAudio"], paths = raw[@"AppPaths"], mix = raw[@"Mixing"], svc = raw[@"ServiceApps"], mic = raw[@"PhoneMic"];
         NSInteger webAudio = [web respondsToSelector:@selector(integerValue)] ? MAX(0, MIN(2, [web integerValue])) : 0;
         NSDictionary *next = @{
             @"Whitelist": [w isKindOfClass:[NSArray class]] ? w : @[],
@@ -151,6 +159,7 @@ static NSDictionary *mixFilter(void) {
             @"AppPaths": [paths isKindOfClass:[NSDictionary class]] ? paths : @{},
             @"Mixing": @(![mix respondsToSelector:@selector(boolValue)] || [mix boolValue]),
             @"ServiceApps": [svc isKindOfClass:[NSDictionary class]] ? svc : @{},
+            @"PhoneMic": @([mic respondsToSelector:@selector(boolValue)] && [mic boolValue]),
         };
         if (![next isEqualToDictionary:filter]) {
             blog(@"FILTER loaded W=%lu B=%lu", (unsigned long)[next[@"Whitelist"] count], (unsigned long)[next[@"Blacklist"] count]);
@@ -529,6 +538,68 @@ static void mixKick(void) {
 %end
 %end
 
+// ---- iPhone microphone with Bluetooth headphones
+// A session that allows Bluetooth recording (AVAudioSession's AllowBluetooth, or a chat mode, which allows it by
+// default) gets a "_WithBluetooth" category: the microphone AND the sound move to the headset's call link (HFP,
+// 16-24 kHz). Answering "no Bluetooth recording" keeps the iPhone microphone and full-quality (A2DP) sound in the
+// headset, about 0.3 s behind. Phone calls have no such category and keep the headset. Siri is left alone.
+static NSDictionary *micApps(void) {
+    static NSDictionary *apps;
+    static NSTimeInterval readAt;
+    NSTimeInterval now = NSDate.date.timeIntervalSince1970;
+    @synchronized(mixableLock()) {
+        if (apps && now - readAt < 1) return apps;
+        readAt = now;
+        NSDictionary *raw = [NSDictionary dictionaryWithContentsOfFile:@(MICFILE)];
+        apps = [raw isKindOfClass:NSDictionary.class] ? raw : @{};
+        return apps;
+    }
+}
+
+static BOOL wantsPhoneMic(id s) {
+    static Class core;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ core = objc_getClass("MXCoreSession"); });
+    if (!core || ![s isKindOfClass:core]) return NO;
+    BOOL on = NO;
+    @try {
+        if (access(OFF, F_OK) == 0) return NO;
+        if ([s respondsToSelector:@selector(isTheAssistant)] && [s isTheAssistant]) return NO;
+        NSString *app = effectiveID(s);
+        id rule = app ? micApps()[app] : nil;
+        on = [rule isEqual:@"phone"] || (![rule isEqual:@"headset"] && [mixFilter()[@"PhoneMic"] boolValue]);
+    } @catch (...) {
+        return NO;
+    }
+    // log each session's answer when it changes (this is asked many times per route change)
+    static NSMapTable *told;
+    @synchronized(mixableLock()) {
+        if (!told) told = [NSMapTable weakToStrongObjectsMapTable];
+        NSNumber *was = [told objectForKey:s];
+        if (!was || was.boolValue != on) {
+            [told setObject:@(on) forKey:s];
+            NSString *cat = [s audioCategory];
+            BOOL records = [cat hasPrefix:@"PlayAndRecord"] || [cat hasPrefix:@"Record"] || [cat hasPrefix:@"VoiceCommand"];
+            if (records && (on || was)) blog(@"MIC %@ -> %@", describe(s), on ? @"iPhone microphone" : @"as the app asks");
+        }
+    }
+    return on;
+}
+
+%group Mic
+%hook MXCoreSessionBase
+- (BOOL)enableBluetoothRecordingPreference {
+    return wantsPhoneMic(self) ? NO : %orig;
+}
+%end
+%hook MXCoreSession
+// "set by the client" makes the NO above count over the chat modes' default
+- (BOOL)enableBluetoothRecordingPreferenceSetByClient {
+    return wantsPhoneMic(self) ? YES : %orig;
+}
+%end
+%end
+
 static int (*orig_should)(void *, void *, uint64_t);
 static int my_should(void *in, void *victim, uint64_t flag) {
     int r = orig_should(in, victim, flag);
@@ -561,9 +632,35 @@ static int my_should(void *in, void *victim, uint64_t flag) {
 #define SESFILE MIXDIR "sessions.plist"  // audiomxd writes: array of session dicts
 #define VOLNOTE "com.goldenappleguy.mixer.audio.volumes"
 #define SESNOTE "com.goldenappleguy.mixer.audio.sessions"
-#define BOOSTFILE MIXDIR "boost.plist"   // SpringBoard writes the limiter settings
+#define BOOSTFILE MIXDIR "boost.plist"   // SpringBoard writes: { master: 1.0..2.0 }
 #define BOOSTDEBUG MIXDIR "boost.debug"  // exists = per-buffer boost stats in the log
 #import "Boost.h"
+// The equalizer (iOS 17+). SpringBoard writes eq.plist: { on, route (0 speaker, 1 Bluetooth, 2 other),
+// curves: three { gains: [10 x dB], pre: dB } in that order } and posts EQNOTE. eq.off = kill switch.
+#define EQFILE MIXDIR "eq.plist"
+#define EQOFF MIXDIR "eq.off"
+#define EQNOTE "com.goldenappleguy.mixer.audio.eq"
+static void mxEQLoad(void) {
+    NSDictionary *d = [NSDictionary dictionaryWithContentsOfFile:@(EQFILE)];
+    float gains[3][MXEQ_BANDS] = {{0}}, pre[3] = {0};
+    NSArray *curves = [d[@"curves"] isKindOfClass:NSArray.class] ? d[@"curves"] : @[];
+    for (NSUInteger c = 0; c < 3 && c < curves.count; c++) {
+        NSDictionary *cv = [curves[c] isKindOfClass:NSDictionary.class] ? curves[c] : nil;
+        NSArray *g = [cv[@"gains"] isKindOfClass:NSArray.class] ? cv[@"gains"] : nil;
+        for (NSUInteger b = 0; b < MXEQ_BANDS && b < g.count; b++)
+            if ([g[b] respondsToSelector:@selector(floatValue)]) gains[c][b] = [g[b] floatValue];
+        if ([cv[@"pre"] respondsToSelector:@selector(floatValue)]) pre[c] = [cv[@"pre"] floatValue];
+    }
+    BOOL on = [d[@"on"] respondsToSelector:@selector(boolValue)] && [d[@"on"] boolValue] && access(EQOFF, F_OK) != 0;
+    uint32_t route = [d[@"route"] respondsToSelector:@selector(unsignedIntValue)] ? MIN(2u, [d[@"route"] unsignedIntValue]) : 2;
+    mxEQSetParams(on, route, gains, pre);
+    static int lastOn = -1; static uint32_t lastRoute = 99;
+    if (lastOn != on || lastRoute != route) {
+        lastOn = on; lastRoute = route;
+        blog(@"EQ %@, output class %u (%@)%@", on ? @"on" : @"off", route, @[@"speaker", @"Bluetooth", @"other"][route],
+             mxbInstalled ? @"" : @" - no output stage, nothing will change");
+    }
+}
 
 static NSMapTable *duckSources; // weak session key -> strong MXDuckingSource
 static BOOL mixerWasOff = YES;
@@ -623,6 +720,12 @@ static void mixCycle(void) {
         NSArray *sessions = mgr ? [mgr copyMXCoreSessionList] : nil;
         NSMutableArray *out = [NSMutableArray array];
         MXBoostSettings bs = mxBoostSettings(@(BOOSTFILE));
+        static NSSet *lastMasterApps;
+        if (!lastMasterApps || ![bs.apps isEqualToSet:lastMasterApps]) {
+            lastMasterApps = bs.apps;
+            blog(@"VOL master applies to: %@", [[bs.apps.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@", "]);
+        }
+        float master = off ? 1.0f : bs.master; // master boost multiplies the sessions of real apps (bs.apps)
         BOOL anyBoost = NO;
         for (id s in sessions) {
             @try {
@@ -633,17 +736,23 @@ static void mixCycle(void) {
                 BOOL hosted = [d isEqualToString:@"com.apple.WebKit.GPU"] || isServiceDisplay(d);
                 NSNumber *v = hosted ? (vols[effectiveID(s)] ?: vols[d]) : vols[d];
                 float app = fminf(fmaxf(v ? v.floatValue : 1.0f, 0.0f), 4.0f);
-                float target = app;
+                // master boost only for real apps (SpringBoard's list): daemons and telephony keep their own level
+                BOOL boosted = [bs.apps containsObject:hosted ? effectiveID(s) : d] || (hosted && [bs.apps containsObject:d]);
+                float target = boosted ? fminf(fmaxf(app * master, 0.0f), 4.0f) : app;
                 // until an output is limited (boost.off, no hook, or no output wrapped) nothing goes above 100%
-                if (!mxBoostReady()) target = fminf(target, 1.0f);
+                BOOL ready = mxBoostReady();
+                if (!ready) target = fminf(target, 1.0f);
                 if (!off) mixApplySession(s, target);
                 if (!off && target > 1.001f) anyBoost = YES;
                 int pid = sessionRealPID(s);
                 mxWatchExit(pid, mixq, ^{ mixKick(); }); // the app quitting takes its row away
+                // the row shows the app's own level, not the product with master boost (which can be exactly
+                // 100%, with no duck at all: 50% x 200%)
+                float shown = ready ? app : fminf(app, 1.0f);
                 NSMutableDictionary *row = [@{@"displayID": d, @"name": [s clientName] ?: @"",
                                  @"pid": @(pid), @"playing": @([s isPlaying] ? 1 : 0),
-                                 @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : target)} mutableCopy];
-                if (!off && target < app - 0.001f) row[@"capped"] = @YES; // boosted in Mixer, held at 100% here
+                                 @"category": [s audioCategory] ?: @"", @"volume": @(off ? 1.0f : shown)} mutableCopy];
+                if (!off && shown < app - 0.001f) row[@"capped"] = @YES; // boosted in Mixer, held at 100% here
                 // The app's OWN interruption style (bypassing MixerAudio's restyle): 1/4/8 interrupt others,
                 // anything else (0x10 mix, 0x20 duck) means the app itself asked to play alongside others.
                 // Mixer uses this to keep such sessions (Discord sounds, muted video) out of solo/pin.
@@ -756,6 +865,9 @@ static void mixerStart(void) {
     notify_register_dispatch(VOLNOTE, &token, mixq, ^(int t) { mixCycle(); });
     // no timer: session hooks, volume changes and apps quitting (mxWatchExit) drive every update
     dispatch_async(mixq, ^{ @autoreleasepool { mixCycle(); } });
+    int eqToken;
+    notify_register_dispatch(EQNOTE, &eqToken, mixq, ^(int t) { mxEQLoad(); });
+    dispatch_async(mixq, ^{ mxEQLoad(); });
     blog(@"VOL mixer running");
 }
 
@@ -768,6 +880,7 @@ static void mixerStart(void) {
         size_t len = sizeof build - 1;
         sysctlbyname("kern.osversion", build, &len, NULL, 0);
         unlink(OUTREADY); // written again once per-app output is in: none left over from an earlier boot
+        unlink(MIXDIR "eq.ready"); // likewise once the output stage (equalizer, master boost) is in
         MXImage im;
         if (!mxMediaExperience(&im, NULL)) { blog(@"build %s: MediaExperience not readable", build); return; }
         void *fn = mxFindShouldInterrupt(&im);
@@ -784,7 +897,16 @@ static void mixerStart(void) {
         if (c && [c instancesRespondToSelector:@selector(mixesWithEveryone)] && [c instancesRespondToSelector:@selector(hostProcessAttribution)])
             %init(Web, MXCoreSession = c);
         else blog(@"MXCoreSession methods missing");
+        Class base = objc_getClass("MXCoreSessionBase");
+        if (!MIXER_MIC) {}
+        else if (c && base && [base instancesRespondToSelector:@selector(enableBluetoothRecordingPreference)] &&
+            [c instancesRespondToSelector:@selector(enableBluetoothRecordingPreferenceSetByClient)])
+            %init(Mic, MXCoreSessionBase = base, MXCoreSession = c);
+        else blog(@"MIC: Bluetooth recording methods missing");
         mxBoostInstall(access(MIXDIR "outputs.off", F_OK) != 0);
+        if (mxbInstalled) [[@"1" dataUsingEncoding:NSUTF8StringEncoding] writeToFile:@(MIXDIR "eq.ready") options:0 error:nil]; // not atomic: the sandbox refuses
+        unlink(MIXDIR "appeq.ready"); // left by test builds' per-app equalizer (back in 1.4)
+        unlink(MIXDIR "appeq.plist");
         mixerStart();
         blog(@"loaded in %s, build %s, hook %@", getprogname(), build, orig_should ? @"installed" : @"FAILED");
     }
