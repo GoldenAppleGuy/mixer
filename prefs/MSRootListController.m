@@ -318,6 +318,15 @@ static NSString *MSPlayerModuleFooter(void) {
 }
 
 - (void)openControlCenter:(PSSpecifier *)specifier {
+    // In a separate settings app (TweakSettings and the like) tweaks that add Control Center modules
+    // (CCSupport) aren't loaded, so a page made here would show only Apple's modules: open Settings instead.
+    if (![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"com.apple.Preferences"]) {
+        NSURL *url = [NSURL URLWithString:@"prefs:root=ControlCenter"];
+        Class ws = NSClassFromString(@"LSApplicationWorkspace");
+        id workspace = [ws respondsToSelector:@selector(defaultWorkspace)] ? [ws performSelector:@selector(defaultWorkspace)] : nil;
+        SEL openSel = NSSelectorFromString(@"openSensitiveURL:withOptions:");
+        if ([workspace respondsToSelector:openSel] && ((BOOL (*)(id, SEL, NSURL *, NSDictionary *))objc_msgSend)(workspace, openSel, url, nil)) return;
+    }
     // Settings ignores prefs: links to itself, so load Apple's Control Center page and push it here.
     NSBundle *b = [NSBundle bundleWithPath:@"/System/Library/PreferenceBundles/ControlCenterSettings.bundle"];
     Class cls = [b load] ? (b.principalClass ?: NSClassFromString(@"CCUISettingsListController")) : nil;
