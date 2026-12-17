@@ -50,6 +50,15 @@
       "views": [
         {
           "class": "DepictionSubheaderView",
+          "title": "1.3.2",
+          "useBoldText": true
+        },
+        {
+          "class": "DepictionMarkdownView",
+          "markdown": "- Mixer's settings pages open with their settings on setups where they showed blank (iOS 17.1.1, Dopamine 3)."
+        },
+        {
+          "class": "DepictionSubheaderView",
           "title": "1.3.1",
           "useBoldText": true
         },

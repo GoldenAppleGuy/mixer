@@ -246,11 +246,24 @@ static void MSRegisterSelectedFirstListController(void) {
     }
 }
 
+// The page's specifier can arrive after the rows were first asked for: load them again for the right page
+- (void)setSpecifier:(PSSpecifier *)specifier {
+    NSString *before = [self.specifier propertyForKey:@"plist"];
+    [super setSpecifier:specifier];
+    NSString *after = [specifier propertyForKey:@"plist"];
+    if (_specifiers && !(before == after || [before isEqualToString:after])) {
+        _specifiers = nil;
+        if (self.isViewLoaded) [self reloadSpecifiers];
+    }
+}
 - (NSArray *)specifiers {
     if (!_specifiers) {
         // the main page (Root) links to a page per topic: each is this controller loading its own plist
         NSString *page = [self.specifier propertyForKey:@"plist"] ?: @"Root";
-        NSMutableArray *specifiers = [[self loadSpecifiersFromPlistName:page target:self] mutableCopy];
+        // from Mixer's own bundle: a page pushed from the main one doesn't always get the bundle passed on (iOS 17.1 with
+        // Dopamine 3 showed the topic pages blank)
+        NSBundle *bundle = [NSBundle bundleForClass:MSRootListController.class];
+        NSMutableArray *specifiers = [[self loadSpecifiersFromPlistName:page target:self bundle:bundle] mutableCopy];
         for (PSSpecifier *s in specifiers) {
             NSString *symbol = [s propertyForKey:@"symbol"];
             if (symbol) [s setProperty:MSSettingsIcon(symbol, [s propertyForKey:@"iconColor"]) forKey:@"iconImage"];
