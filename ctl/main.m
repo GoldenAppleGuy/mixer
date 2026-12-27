@@ -1,7 +1,7 @@
 // mixerctl: Mixer's command line, used by its RemoteCompanion add-on. It hands the words to Mixer in
 // SpringBoard (a request file plus a notification) and prints the answer. Runs as mobile.
 //
-//   mixerctl volume <app> <0-200|up|down|mute|unmute>   (above 100 needs Volume Boost on)
+//   mixerctl volume <app> <0-200|up|down|mute|unmute> | volume reset   (above 100 needs Volume Boost on)
 //   mixerctl boost [100-200|off|status]                  (master boost, iOS 17+; needs Volume Boost on)
 //   mixerctl eq [on|off|toggle|status] | eq preset <name> | eq band <1-10|Hz> <dB> | eq reset   (equalizer, iOS 17+)
 //   mixerctl play|pause|toggle|next|previous [app]

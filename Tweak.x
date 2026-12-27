@@ -1735,6 +1735,42 @@ static void mixerWriteVolumeKeys(NSArray *keys, float v) {
         } @catch (NSException *e) { mslog(@"mixer write exception %@", e.name); }
     });
 }
+// Reset every saved app volume back to 100% (empty volumes.plist) and clear saved pre-mute levels.
+// Returns 1 if any volume changed, 0 if all were already at 100%, or -1 if writing failed.
+static int msResetAllVolumes(void) {
+    __block int result = 0;
+    dispatch_sync(fileq, ^{
+        @try {
+            NSString *path = @(VOLFILEP);
+            NSDictionary *before = [NSDictionary dictionaryWithContentsOfFile:path];
+            BOOL hadNonDefault = NO;
+            for (NSString *k in before) {
+                id val = before[k];
+                if ([val respondsToSelector:@selector(floatValue)] && fabsf([val floatValue] - 1.0f) >= 0.001f) {
+                    hadNonDefault = YES;
+                    break;
+                }
+            }
+            if (before.count) {
+                if (![@{} writeToFile:path atomically:YES]) {
+                    mslog(@"volume reset write failed: %@", path);
+                    result = -1;
+                    return;
+                }
+                notify_post(AVOLNOTE);
+            }
+            NSString *mutedPath = @STATEDIR "/muted.plist";
+            if ([NSFileManager.defaultManager fileExistsAtPath:mutedPath]) {
+                [NSFileManager.defaultManager removeItemAtPath:mutedPath error:nil];
+            }
+            result = hadNonDefault ? 1 : 0;
+        } @catch (NSException *e) {
+            mslog(@"volume reset exception %@", e.name);
+            result = -1;
+        }
+    });
+    return result;
+}
 // The limit came down (Volume Boost off, or a lower Maximum Boost): per-app volumes above it come down too.
 #define MXEQ_BANDS_SB 10 // the equalizer's bands (audio/EQ.h MXEQ_BANDS)
 static float msMasterValue = -1; // Master Boost as set (< 0: not read yet); see msReadMasterBoost
@@ -5642,7 +5678,7 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
     NSString *verb = args.firstObject.lowercaseString ?: @"";
     NSArray *rest = args.count > 1 ? [args subarrayWithRange:NSMakeRange(1, args.count - 1)] : @[];
     NSString *restText = [rest componentsJoinedByString:@" "];
-    NSString *usage = @"usage: mixerctl volume <app> <0-200|up|down|mute|unmute> | boost [100-200|off|status] | eq [on|off|status|preset <name>|band <n> <dB>|reset] | play|pause|toggle|next|previous [app] | "
+    NSString *usage = @"usage: mixerctl volume <app> <0-200|up|down|mute|unmute> | volume reset | boost [100-200|off|status] | eq [on|off|status|preset <name>|band <n> <dB>|reset] | play|pause|toggle|next|previous [app] | "
                        "hide|unhide <app> | mixing [on|off|toggle] | mix [all|chosen] | web [app|chosen|never] | enabled [on|off|toggle] | speaker [0-100] | pills | status | playing | last";
     #define FAIL(msg) return @{@"code": @1, @"out": (msg)}
     #define OK(msg) return @{@"code": @0, @"out": (msg)}
@@ -5868,6 +5904,12 @@ static NSDictionary *msRunCommand(NSArray<NSString *> *args) {
         OK(([NSString stringWithFormat:@"master boost %ld%%%@", lround(v * 100), note]));
     }
     if ([verb isEqualToString:@"volume"]) {
+        if (rest.count == 1 && [[rest.firstObject lowercaseString] isEqualToString:@"reset"]) {
+            int r = msResetAllVolumes();
+            if (r < 0) FAIL(@"Couldn't reset app volumes");
+            if (activeMixerView && ![(UIView *)activeMixerView isHidden]) [(id)activeMixerView performSelector:@selector(refresh)];
+            OK(r ? @"All apps reset to 100%" : @"All apps already at 100%");
+        }
         if (rest.count < 2) FAIL(usage);
         NSString *level = [rest.lastObject lowercaseString];
         NSString *name = [[rest subarrayWithRange:NSMakeRange(0, rest.count - 1)] componentsJoinedByString:@" "];
