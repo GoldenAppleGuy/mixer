@@ -3177,6 +3177,7 @@ static NSString *msRouteSymbol(void) {
 // per-app output: the app this button picks an output for (a mixer row or a Mixer Player page)
 @property (nonatomic, copy) NSString *app;
 @property (nonatomic) BOOL isMixerGlyph; // made with another symbol (Mixer Player's mixer button): not an output glyph
+@property (nonatomic, copy) NSString *fixedSymbol;
 @end
 @implementation MSOutputButton
 + (instancetype)buttonWithSize:(CGFloat)size { return [self buttonWithSize:size plain:NO]; }
@@ -3204,6 +3205,7 @@ static NSString *msRouteSymbol(void) {
     b.tintColor = UIColor.whiteColor;
     b.accessibilityLabel = symbol ? @"Volume Mixer" : @"Output";
     b.isMixerGlyph = symbol != nil;
+    b.fixedSymbol = symbol;
     if (!symbol) {
         [NSNotificationCenter.defaultCenter addObserver:b selector:@selector(routeChanged) name:AVAudioSessionRouteChangeNotification object:nil];
         [b refreshGlyph];
@@ -3226,7 +3228,20 @@ static NSString *msRouteSymbol(void) {
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.layer.cornerRadius = MIN(self.bounds.size.width, self.bounds.size.height) / 2;
+    CGFloat side = MIN(self.bounds.size.width, self.bounds.size.height);
+    self.layer.cornerRadius = side / 2;
+    if (side > 0) {
+        CGFloat target = side * (self.plain ? 0.58 : 0.42);
+        if (fabs(target - self.glyphSize) > 0.5) {
+            self.glyphSize = target;
+            if (self.fixedSymbol) {
+                UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:target weight:UIImageSymbolWeightSemibold];
+                [self setImage:[UIImage systemImageNamed:self.fixedSymbol withConfiguration:cfg] forState:UIControlStateNormal];
+            } else {
+                [self refreshGlyph];
+            }
+        }
+    }
     [self sendSubviewToBack:self.glow];
 }
 - (void)pressDown {

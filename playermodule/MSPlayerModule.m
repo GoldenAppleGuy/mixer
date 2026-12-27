@@ -28,18 +28,67 @@ static CGSize MSControlCenterSize(UIViewController *vc) {
 }
 static CGFloat MSExpandedHeight(UIViewController *vc) {
     CGSize s = MSControlCenterSize(vc);
-    if (s.width > s.height) return MAX(120.0, s.height - 48.0);
+    if (s.width > s.height) return MIN(560.0, MAX(120.0, s.height - 48.0));
     return MIN(560.0, s.height - 280.0);
 }
 static CGFloat MSExpandedWidth(UIViewController *vc) {
     CGSize s = MSControlCenterSize(vc);
-    if (s.width > s.height) return MIN(s.width - 32.0, 520.0);
-    return s.width - 32.0;
+    return MIN(s.width - 32.0, 520.0);
+}
+
+typedef struct {
+    CGFloat pad;
+    CGFloat artSide;
+    CGFloat artRadius;
+    CGFloat appGap;
+    CGFloat topGap;
+    CGFloat titleFont;
+    CGFloat artistFont;
+    CGFloat appFont;
+    CGFloat titleH;
+    CGFloat artistH;
+    CGFloat btnSide;
+    CGFloat btnInset;
+    CGFloat btnStep;
+    CGFloat ctrlH;
+    CGFloat ctrlBottomMargin;
+    CGFloat dotMargin;
+    CGFloat playSymbol;
+    CGFloat sideSymbol;
+    CGFloat skipSymbol;
+} MSPlayerMetrics;
+
+static MSPlayerMetrics MSPlayerMetricsForSize(CGSize sz) {
+    CGFloat side = MIN(sz.width, sz.height);
+    CGFloat t = side >= 158.0 ? 1.0 : (side <= 136.0 ? 0.0 : (side - 136.0) / 22.0);
+    MSPlayerMetrics m;
+    m.pad = round(9.0 + 3.0 * t);
+    m.artSide = round(30.0 + 8.0 * t);
+    m.artRadius = round(6.5 + 1.5 * t);
+    m.appGap = round(6.0 + 2.0 * t);
+    m.topGap = round(5.0 + 3.0 * t);
+    m.titleFont = round((13.0 + 1.0 * t) * 2.0) / 2.0;
+    m.artistFont = round((11.0 + 1.0 * t) * 2.0) / 2.0;
+    m.appFont = round((10.5 + 0.5 * t) * 2.0) / 2.0;
+    m.titleH = round(16.0 + 2.0 * t);
+    m.artistH = round(14.0 + 2.0 * t);
+    m.btnSide = round(28.0 + 8.0 * t);
+    m.btnInset = round(5.0 + 1.0 * t);
+    m.btnStep = round(26.0 + 8.0 * t);
+    m.ctrlH = round(26.0 + 4.0 * t);
+    m.ctrlBottomMargin = round(16.0 + 6.0 * t);
+    m.dotMargin = round(9.0 + 3.0 * t);
+    m.playSymbol = round(19.0 + 5.0 * t);
+    m.sideSymbol = round(14.0 + 3.0 * t);
+    m.skipSymbol = round(16.0 + 3.0 * t);
+    return m;
 }
 
 @implementation MSMarquee {
     NSString *_shownText;
     CGFloat _shownWidth;
+    CGFloat _shownHeight;
+    CGFloat _shownFontSize;
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
@@ -57,9 +106,12 @@ static CGFloat MSExpandedWidth(UIViewController *vc) {
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
-    if ([_shownText isEqualToString:_text ?: @""] && _shownWidth == w) return;
+    CGFloat fs = _label.font.pointSize;
+    if ([_shownText isEqualToString:_text ?: @""] && fabs(_shownWidth - w) < 0.5 && fabs(_shownHeight - h) < 0.5 && fabs(_shownFontSize - fs) < 0.1) return;
     _shownText = [_text ?: @"" copy];
     _shownWidth = w;
+    _shownHeight = h;
+    _shownFontSize = fs;
     [_label.layer removeAnimationForKey:@"marquee"];
     _label.text = _shownText;
     CGSize need = [_label sizeThatFits:CGSizeMake(CGFLOAT_MAX, h)];
@@ -96,12 +148,16 @@ static CGFloat MSExpandedWidth(UIViewController *vc) {
 @property (nonatomic) NSUInteger artHash;
 @property (nonatomic, readonly) NSInteger skipBack, skipForward;
 - (void)setSkipBack:(NSInteger)back forward:(NSInteger)fwd;
+- (void)setAppName:(NSString *)name;
 @property (nonatomic, strong) UIView *output;      // per page, so they slide with it
 @property (nonatomic, strong) UIButton *mixerButton;
 @end
 
 @implementation MSPlayerPage {
     BOOL _shownStop;
+    CGFloat _playSymbol;
+    CGFloat _sideSymbol;
+    CGFloat _skipSymbol;
 }
 static UIButton *msButton(NSString *symbol, CGFloat size) {
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -112,6 +168,9 @@ static UIButton *msButton(NSString *symbol, CGFloat size) {
 }
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
+        _playSymbol = 24;
+        _sideSymbol = 17;
+        _skipSymbol = 19;
         _art = [UIImageView new];
         _art.contentMode = UIViewContentModeScaleAspectFill;
         _art.clipsToBounds = YES;
@@ -127,9 +186,9 @@ static UIButton *msButton(NSString *symbol, CGFloat size) {
         _app.font = [UIFont systemFontOfSize:11 weight:UIFontWeightMedium];
         _app.numberOfLines = 2;
         _app.textColor = [UIColor colorWithWhite:1 alpha:0.5];
-        _prev = msButton(@"backward.fill", 17);
-        _play = msButton(@"play.fill", 24);
-        _next = msButton(@"forward.fill", 17);
+        _prev = msButton(@"backward.fill", _sideSymbol);
+        _play = msButton(@"play.fill", _playSymbol);
+        _next = msButton(@"forward.fill", _sideSymbol);
         _track = [UIView new];
         _track.backgroundColor = [UIColor colorWithWhite:1 alpha:0.2];
         _track.layer.cornerRadius = 1.5;
@@ -142,26 +201,59 @@ static UIButton *msButton(NSString *symbol, CGFloat size) {
     }
     return self;
 }
+- (void)setAppName:(NSString *)name {
+    _app.text = name;
+    BOOL oneWord = [name rangeOfString:@" "].location == NSNotFound;
+    _app.numberOfLines = oneWord ? 1 : 2;
+    _app.adjustsFontSizeToFitWidth = oneWord;
+    _app.minimumScaleFactor = 0.75;
+    _app.lineBreakMode = NSLineBreakByTruncatingTail;
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
     // 2x2 tile: artwork and app name on top, title and artist, progress bar, then the buttons
-    CGFloat w = self.bounds.size.width, h = self.bounds.size.height, pad = 12;
-    CGFloat artSide = 38;
-    _art.frame = CGRectMake(pad, pad, artSide, artSide);
-    _app.frame = CGRectMake(pad + artSide + 8, pad, w - pad * 2 - artSide - 8 - 38, artSide); // room for the output button
-    CGFloat y = pad + artSide + 8;
-    _title.frame = CGRectMake(pad, y, w - pad * 2 - 30, 18); // room for the mixer button above its right end
-    _artist.frame = CGRectMake(pad, y + 18, w - pad * 2, 16);
-    CGFloat by = h - pad - 40; // buttons row, raised clear of the page dots
-    _track.frame = CGRectMake(pad, MAX(y + 36, MIN(y + 40, by - 8)), w - pad * 2, 3);
-    [self layoutFill];
-    CGFloat third = (w - pad * 2) / 3.0;
-    _prev.frame = CGRectMake(pad, by, third, 30);
-    _play.frame = CGRectMake(pad + third, by, third, 30);
-    _next.frame = CGRectMake(pad + third * 2, by, third, 30);
+    CGFloat w = self.bounds.size.width, h = self.bounds.size.height;
+    if (w <= 0 || h <= 0) return;
+    MSPlayerMetrics m = MSPlayerMetricsForSize(self.bounds.size);
+    _art.frame = CGRectMake(m.pad, m.pad, m.artSide, m.artSide);
+    _art.layer.cornerRadius = m.artRadius;
+    CGFloat btnX = w - m.btnInset - m.btnSide;
     // output in the top right corner, as far from the top as from the side; the mixer button under it
-    _output.frame = CGRectMake(w - 6 - 36, 6, 36, 36);
-    _mixerButton.frame = CGRectMake(w - 6 - 36, 6 + 34, 36, 36);
+    _output.frame = CGRectMake(btnX, m.btnInset, m.btnSide, m.btnSide);
+    _mixerButton.frame = CGRectMake(btnX, m.btnInset + m.btnStep, m.btnSide, m.btnSide);
+    CGFloat appX = m.pad + m.artSide + m.appGap;
+    if (fabs(_app.font.pointSize - m.appFont) > 0.1) _app.font = [UIFont systemFontOfSize:m.appFont weight:UIFontWeightMedium];
+    _app.frame = CGRectMake(appX, m.pad, MAX(0, btnX - appX), m.artSide);
+    if (fabs(_title.label.font.pointSize - m.titleFont) > 0.1) {
+        _title.label.font = [UIFont systemFontOfSize:m.titleFont weight:UIFontWeightSemibold];
+        [_title setNeedsLayout];
+    }
+    if (fabs(_artist.label.font.pointSize - m.artistFont) > 0.1) {
+        _artist.label.font = [UIFont systemFontOfSize:m.artistFont];
+        [_artist setNeedsLayout];
+    }
+    CGFloat titleY = m.pad + m.artSide + m.topGap;
+    _title.frame = CGRectMake(m.pad, titleY, MAX(0, btnX - m.pad), m.titleH);
+    CGFloat artistY = titleY + m.titleH;
+    CGFloat mixerBottom = m.btnInset + m.btnStep + m.btnSide;
+    CGFloat artistRight = (artistY < mixerBottom - 4) ? btnX : (w - m.pad);
+    _artist.frame = CGRectMake(m.pad, artistY, MAX(0, artistRight - m.pad), m.artistH);
+    CGFloat artistBottom = artistY + m.artistH;
+    CGFloat by = MAX(artistBottom + 9, h - m.ctrlBottomMargin - m.ctrlH); // buttons row, raised clear of the page dots
+    CGFloat trackY = MAX(artistBottom + 2, MIN(artistBottom + 6, floor((artistBottom + by - 3) / 2.0)));
+    _track.frame = CGRectMake(m.pad, trackY, MAX(0, w - m.pad * 2), 3);
+    [self layoutFill];
+    CGFloat third = MAX(0, w - m.pad * 2) / 3.0;
+    _prev.frame = CGRectMake(m.pad, by, third, m.ctrlH);
+    _play.frame = CGRectMake(m.pad + third, by, third, m.ctrlH);
+    _next.frame = CGRectMake(m.pad + third * 2, by, third, m.ctrlH);
+    if (fabs(_playSymbol - m.playSymbol) > 0.1 || fabs(_sideSymbol - m.sideSymbol) > 0.1 || fabs(_skipSymbol - m.skipSymbol) > 0.1) {
+        _playSymbol = m.playSymbol;
+        _sideSymbol = m.sideSymbol;
+        _skipSymbol = m.skipSymbol;
+        [self applyPlayIcon];
+        [self applySkipIcons];
+    }
 }
 - (void)setOutput:(UIView *)output { [_output removeFromSuperview]; _output = output; if (output) [self addSubview:output]; [self setNeedsLayout]; }
 - (void)setMixerButton:(UIButton *)button { [_mixerButton removeFromSuperview]; _mixerButton = button; if (button) [self addSubview:button]; [self setNeedsLayout]; }
@@ -173,27 +265,34 @@ static UIButton *msButton(NSString *symbol, CGFloat size) {
     _fraction = fraction;
     [self layoutFill];
 }
+- (void)applySkipIcons {
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:_skipSymbol weight:UIImageSymbolWeightSemibold];
+    UIImageSymbolConfiguration *plainCfg = [UIImageSymbolConfiguration configurationWithPointSize:_sideSymbol weight:UIImageSymbolWeightSemibold];
+    UIImage *(^sym)(NSString *, NSInteger, NSString *) = ^UIImage *(NSString *base, NSInteger n, NSString *plain) {
+        UIImage *i = n > 0 ? [UIImage systemImageNamed:[NSString stringWithFormat:@"%@.%ld", base, (long)n] withConfiguration:c] : nil;
+        if (!i && n > 0) i = [UIImage systemImageNamed:base withConfiguration:c];
+        return i ?: [UIImage systemImageNamed:plain withConfiguration:plainCfg];
+    };
+    [_prev setImage:sym(@"gobackward", _skipBack, @"backward.fill") forState:UIControlStateNormal];
+    [_next setImage:sym(@"goforward", _skipForward, @"forward.fill") forState:UIControlStateNormal];
+    _prev.accessibilityLabel = _skipBack > 0 ? [NSString stringWithFormat:@"Back %ld Seconds", (long)_skipBack] : @"Previous";
+    _next.accessibilityLabel = _skipForward > 0 ? [NSString stringWithFormat:@"Forward %ld Seconds", (long)_skipForward] : @"Next";
+}
 // podcast-style apps skip by seconds in place of previous / next; 0 means a plain track button
 - (void)setSkipBack:(NSInteger)back forward:(NSInteger)fwd {
     if (back == _skipBack && fwd == _skipForward && [_prev imageForState:UIControlStateNormal]) return;
     _skipBack = back; _skipForward = fwd;
-    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
-    UIImage *(^sym)(NSString *, NSInteger, NSString *) = ^UIImage *(NSString *base, NSInteger n, NSString *plain) {
-        UIImage *i = n > 0 ? [UIImage systemImageNamed:[NSString stringWithFormat:@"%@.%ld", base, (long)n] withConfiguration:c] : nil;
-        if (!i && n > 0) i = [UIImage systemImageNamed:base withConfiguration:c];
-        return i ?: [UIImage systemImageNamed:plain withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:17 weight:UIImageSymbolWeightSemibold]];
-    };
-    [_prev setImage:sym(@"gobackward", back, @"backward.fill") forState:UIControlStateNormal];
-    [_next setImage:sym(@"goforward", fwd, @"forward.fill") forState:UIControlStateNormal];
-    _prev.accessibilityLabel = back > 0 ? [NSString stringWithFormat:@"Back %ld Seconds", (long)back] : @"Previous";
-    _next.accessibilityLabel = fwd > 0 ? [NSString stringWithFormat:@"Forward %ld Seconds", (long)fwd] : @"Next";
+    [self applySkipIcons];
+}
+- (void)applyPlayIcon {
+    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:_playSymbol weight:UIImageSymbolWeightSemibold];
+    [_play setImage:[UIImage systemImageNamed:_shownStop ? @"stop.fill" : _playing ? @"pause.fill" : @"play.fill" withConfiguration:c] forState:UIControlStateNormal];
 }
 - (void)setPlaying:(BOOL)playing {
     if (_playing == playing && _shownStop == (_stopOnly && playing) && [_play imageForState:UIControlStateNormal]) return;
     _playing = playing;
     _shownStop = _stopOnly && playing;
-    UIImageSymbolConfiguration *c = [UIImageSymbolConfiguration configurationWithPointSize:24 weight:UIImageSymbolWeightSemibold];
-    [_play setImage:[UIImage systemImageNamed:_shownStop ? @"stop.fill" : playing ? @"pause.fill" : @"play.fill" withConfiguration:c] forState:UIControlStateNormal];
+    [self applyPlayIcon];
 }
 @end
 
@@ -270,14 +369,18 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
     CGRect b = self.view.bounds;
     _scroll.frame = b;
     _empty.frame = b;
-    _dots.transform = CGAffineTransformIdentity;
-    _dots.frame = CGRectMake(0, 0, b.size.width, 12);
-    _dots.transform = CGAffineTransformMakeScale(0.6, 0.6);
-    _dots.center = CGPointMake(b.size.width / 2, b.size.height - 12); // off the bottom edge, under the buttons
-    // the glyph sits as far from the top as from the side, inside the module's rounded corner
-    // the module's own pair shows only while there are no pages (Not Playing); each page has its own
-    _output.frame = CGRectMake(b.size.width - 6 - 36, 6, 36, 36);
-    _mixerButton.frame = CGRectMake(b.size.width - 6 - 36, 6 + 34, 36, 36);
+    if (b.size.width > 0 && b.size.height > 0) {
+        MSPlayerMetrics m = MSPlayerMetricsForSize(b.size);
+        _dots.transform = CGAffineTransformIdentity;
+        _dots.frame = CGRectMake(0, 0, b.size.width, 12);
+        _dots.transform = CGAffineTransformMakeScale(0.6, 0.6);
+        _dots.center = CGPointMake(b.size.width / 2, b.size.height - m.dotMargin); // off the bottom edge, under the buttons
+        // the glyph sits as far from the top as from the side, inside the module's rounded corner
+        // the module's own pair shows only while there are no pages (Not Playing); each page has its own
+        CGFloat btnX = b.size.width - m.btnInset - m.btnSide;
+        _output.frame = CGRectMake(btnX, m.btnInset, m.btnSide, m.btnSide);
+        _mixerButton.frame = CGRectMake(btnX, m.btnInset + m.btnStep, m.btnSide, m.btnSide);
+    }
     _output.hidden = _mixerButton.hidden = _pages.count > 0;
     if (!_mixer.superview) { // the expanded mixer has its own
         [self.view bringSubviewToFront:_output];
@@ -335,7 +438,7 @@ static Class bridge(void) { return NSClassFromString(@"MSMediaBridge"); }
     for (NSUInteger i = 0; i < data.count && i < _pages.count; i++) {
         NSDictionary *d = data[i];
         MSPlayerPage *p = _pages[i];
-        p.app.text = d[@"name"];
+        [p setAppName:d[@"name"]];
         p.title.text = [d[@"title"] length] ? d[@"title"] : d[@"name"];
         p.artist.text = d[@"artist"] ?: @"";
         p.stopOnly = d[@"canPause"] && ![d[@"canPause"] boolValue];

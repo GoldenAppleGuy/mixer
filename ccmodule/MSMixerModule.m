@@ -37,13 +37,12 @@ static CGSize MSControlCenterSize(UIViewController *vc) {
 }
 static CGFloat MSExpandedHeight(UIViewController *vc) {
     CGSize s = MSControlCenterSize(vc);
-    if (s.width > s.height) return MAX(120.0, s.height - 48.0);
+    if (s.width > s.height) return MIN(560.0, MAX(120.0, s.height - 48.0));
     return MIN(560.0, s.height - 280.0);
 }
 static CGFloat MSExpandedWidth(UIViewController *vc) {
     CGSize s = MSControlCenterSize(vc);
-    if (s.width > s.height) return MIN(s.width - 32.0, 520.0);
-    return s.width - 32.0;
+    return MIN(s.width - 32.0, 520.0);
 }
 
 @implementation MSMixerModuleViewController {
