@@ -24,6 +24,15 @@
       "banner": { "subtitle": "{out}", "failed": "No such app" }
     },
     {
+      "command": "volume-reset",
+      "name": "Reset App Volumes",
+      "icon": "arrow.counterclockwise",
+      "run": [
+        { "exec": ["{jbroot}/usr/bin/mixerctl", "volume", "reset"], "as": "out", "stopOnError": true }
+      ],
+      "banner": { "subtitle": "{out}" }
+    },
+    {
       "command": "boost",
       "name": "Master Boost",
       "icon": "speaker.wave.3.fill",

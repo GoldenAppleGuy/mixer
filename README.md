@@ -90,7 +90,7 @@ Mixer lets apps play audio at the same time and gives each one its own controls.
 
 With [RemoteCompanion](https://github.com/saihgupr/remotecompanion) 4.5 or later, Mixer adds an add-on there:
 
-- **Actions**: set or change an app's volume, mute it, set Master Boost, turn the Equalizer on or off or pick a preset, show the volume sliders, open the App Audio page of the app in front, play, pause or skip in a given app, hide or show an app, turn mixing on or off, switch between all apps and chosen apps, set Web Audio, turn Mixer on or off, and read its status.
+- **Actions**: set or change an app's volume, reset all app volumes to 100%, mute an app, set Master Boost, turn the Equalizer on or off or pick a preset, show the volume sliders, open the App Audio page of the app in front, play, pause or skip in a given app, hide or show an app, turn mixing on or off, switch between all apps and chosen apps, set Web Audio, turn Mixer on or off, and read its status.
 - **Trigger**: an app starting to play, or the last one stopping.
 - **Conditions**: how many apps are playing, and whether mixing is on.
 - **Settings**: Mixer's main settings, including Volume Boost, Maximum Boost, the limiter settings and Loudness, on the add-on's page in RemoteCompanion.
@@ -100,7 +100,7 @@ With [RemoteCompanion](https://github.com/saihgupr/remotecompanion) 4.5 or later
 `mixerctl` controls Mixer from a terminal or a script (the add-on uses it):
 
 ```
-mixerctl volume <app> <0-200|up|down|mute|unmute>
+mixerctl volume <app> <0-200|up|down|mute|unmute> | volume reset
 mixerctl boost [100-200|off|status]
 mixerctl eq [on|off|toggle|status] | eq preset <name> | eq band <1-10|Hz> <dB> | eq reset
 mixerctl play|pause|toggle|next|previous [app]
